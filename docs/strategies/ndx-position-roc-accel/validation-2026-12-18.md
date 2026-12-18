@@ -157,13 +157,48 @@ version that passes validation would need at least:
 
 ## Specialist findings
 
-**Risk manager:** Overlay is structurally blind to the system's largest-loss scenarios (bear states);
-fires as near-random noise in bull markets (no magnitude floor); 2022 underperformance explained by
-asymmetric SQQQ inaction; compounded overlay stack can reduce TQQQ to 7.5% with overlay listed
-as "applied" and misleading operators. Recommendation: do not enable; add magnitude floor before
-re-validation.
+### Risk manager
+Overlay is structurally blind to the system's largest-loss scenarios (bear states) because the
+trigger requires `tqqq > 0` and bear states already set tqqq=0. Fires as near-random noise in
+bull markets (no magnitude floor). 2022 underperformance explained by asymmetric SQQQ inaction:
+brief rallies triggered the trim on the few profitable days while SQQQ bear legs went untouched.
+Compounded overlay stack can reduce TQQQ to 7.5% with overlay logged as "applied", misleading
+operators. **Recommendation: do not enable; add magnitude floor before re-validation.**
 
-**Quant validator:** *(report pending — will be added when received)*
+### Quant validator (independent reproduction)
+Reproduced the full backtest independently (with VIX data, which shifts Sharpe slightly higher):
+
+| Config | CAGR | Sharpe | roc_accel_applied days |
+|---|---|---|---|
+| Baseline | 6.43% | 0.356 | 0 |
+| trim=0.4 | 4.25% | 0.293 | 2,453 |
+| trim=0.5 | 5.36% | 0.326 | 2,453 |
+| trim=0.6 (default) | 5.07% | 0.318 | 2,453 |
+| trim=0.7 | 6.24% | 0.352 | 2,453 |
+| trim=1.0 | 6.43% | 0.356 | 2,453* |
+
+*2,453 "applied" log entries even at trim=1.0 — a no-op bug now fixed (commit after this report).
+
+**Key finding: overlay fires on 44.8% of all bullish days** (2,453 of 5,480 days where the
+system is long and ROC > 0). That is near-random — by arithmetic, `ROC.diff(3) < 0` is true
+roughly half the time in a trending series. The overlay has no secondary confirmation filter.
+
+**Lookahead confirmed clear:** `ROC.diff(3)` = `ROC[k] − ROC[k−3]` — strictly backward-looking,
+verified numerically. Execution delay clean: signal at k → decided[k] → applied at k−delay_bars.
+
+**Overfitting assessment:** No value of `roc_accel_trim < 0.9` improves on the baseline in any
+sub-period. The consistent underperformance is structural, not a tuning problem. The apparent
+"trim=0.7 beats baseline" in the initial run was not reproduced with VIX data (6.24% vs 6.43%),
+well inside one Sharpe standard error (~0.157).
+
+**Minor bug fixed:** `status="applied"` was logged even at trim=1.0 (no-op). Fixed in the
+same commit as this report — guard now checks `cfg.roc_accel_trim < 1.0` before logging applied.
+
+**What would change the verdict:**
+- Evidence that the 2,453 triggered days cluster around true market tops (scatter of TQQQ
+  returns on triggered vs non-triggered days)
+- A secondary confirmation filter (VIX rising OR breadth falling) before the trim fires
+- Longer window (roc_accel_window=10+) to identify multi-week deceleration rather than 3-day noise
 
 ---
 

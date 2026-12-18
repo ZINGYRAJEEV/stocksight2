@@ -273,13 +273,20 @@ def apply_overlays(
         overlays.append({"name": "roc_accel", "status": "not_triggered",
                          "detail": f"ROC={float(roc_pct):.2f}% (not in bull territory; state machine handles this)"})
     elif float(roc_change) < 0 and tqqq > 0:
-        tqqq *= cfg.roc_accel_trim
-        overlays.append({"name": "roc_accel", "status": "applied",
-                         "detail": (
-                             f"EXHAUSTION_WARNING: ROC={float(roc_pct):.2f}% positive but "
-                             f"decelerating {float(roc_change):+.2f}pp/{cfg.roc_accel_window}d "
-                             f"— TQQQ trimmed x{cfg.roc_accel_trim}"
-                         )})
+        if cfg.roc_accel_trim < 1.0:
+            tqqq *= cfg.roc_accel_trim
+            overlays.append({"name": "roc_accel", "status": "applied",
+                             "detail": (
+                                 f"EXHAUSTION_WARNING: ROC={float(roc_pct):.2f}% positive but "
+                                 f"decelerating {float(roc_change):+.2f}pp/{cfg.roc_accel_window}d "
+                                 f"— TQQQ trimmed x{cfg.roc_accel_trim}"
+                             )})
+        else:
+            overlays.append({"name": "roc_accel", "status": "not_triggered",
+                             "detail": (
+                                 f"EXHAUSTION_WARNING detected but trim=1.0 (no-op): "
+                                 f"ROC={float(roc_pct):.2f}% decelerating {float(roc_change):+.2f}pp"
+                             )})
     else:
         overlays.append({"name": "roc_accel", "status": "not_triggered",
                          "detail": (
