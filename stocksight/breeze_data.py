@@ -28,6 +28,11 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+try:
+    import risk_gate
+except ImportError:  # imported as stocksight.breeze_data
+    from . import risk_gate
+
 _IST = ZoneInfo("Asia/Kolkata")
 _CLIENT: Any = None
 _CLIENT_READY = False
@@ -410,8 +415,13 @@ def _place_order(
     price: Optional[float],
     stoploss: Optional[float],
     product: str,
+    ref_price: Optional[float] = None,
+    source: str = "",
 ) -> tuple[bool, str, Any]:
-    """Low-level Breeze order call. Returns (ok, message, raw_response)."""
+    """Low-level Breeze order call. Returns (ok, message, raw_response).
+
+    Every order passes the central pre-trade risk gate (risk_gate.check_order) first.
+    """
     parsed = _parse_breeze_symbol(raw_ticker)
     if parsed is None:
         return False, "Not an NSE/BSE symbol.", None
@@ -419,6 +429,31 @@ def _place_order(
     client = _get_client()
     if client is None:
         return False, _LAST_ERROR or "Breeze not connected.", None
+    if action == "buy" and not (ref_price and ref_price > 0):
+        ref_price = price if price and price > 0 else get_ltp(raw_ticker)
+    decision = risk_gate.check_order(
+        raw_ticker, action, int(quantity), ref_price, order_type=order_type, source=source,
+    )
+    if not decision.allowed:
+        return False, f"Blocked by risk gate: {decision.reason}", None
+    ok, msg, resp = _send_order(
+        client, exch_code, stock_code, action, quantity, order_type, price, stoploss, product,
+    )
+    risk_gate.record_order(raw_ticker, action, int(quantity), decision, ok, msg, source)
+    return ok, msg, resp
+
+
+def _send_order(
+    client: Any,
+    exch_code: str,
+    stock_code: str,
+    action: str,
+    quantity: int,
+    order_type: str,
+    price: Optional[float],
+    stoploss: Optional[float],
+    product: str,
+) -> tuple[bool, str, Any]:
     code = _resolve_stock_code(client, exch_code, stock_code)
     try:
         resp = client.place_order(
@@ -454,8 +489,10 @@ def place_buy_order(
     order_type: str = "market",
     price: Optional[float] = None,
     product: str = "cash",
+    ref_price: Optional[float] = None,
+    source: str = "",
 ) -> tuple[bool, str, Any]:
-    """Place a BUY order (market or limit)."""
+    """Place a BUY order (market or limit). `ref_price` sizes the risk check for market orders."""
     return _place_order(
         raw_ticker,
         action="buy",
@@ -464,6 +501,8 @@ def place_buy_order(
         price=price if order_type == "limit" else None,
         stoploss=None,
         product=product,
+        ref_price=ref_price,
+        source=source,
     )
 
 
@@ -473,6 +512,7 @@ def place_stoploss_sell(
     trigger_price: float,
     limit_price: Optional[float] = None,
     product: str = "cash",
+    source: str = "",
 ) -> tuple[bool, str, Any]:
     """Place a stop-loss SELL order — sells if price falls to trigger_price."""
     return _place_order(
@@ -483,6 +523,7 @@ def place_stoploss_sell(
         price=limit_price if limit_price else trigger_price,
         stoploss=trigger_price,
         product=product,
+        source=source,
     )
 
 
@@ -492,6 +533,7 @@ def place_sell_order(
     order_type: str = "market",
     price: Optional[float] = None,
     product: str = "cash",
+    source: str = "",
 ) -> tuple[bool, str, Any]:
     """Place a SELL order (market or limit) to exit a long position."""
     return _place_order(
@@ -502,7 +544,54 @@ def place_sell_order(
         price=price if order_type == "limit" else None,
         stoploss=None,
         product=product,
+        source=source,
     )
+
+
+def place_buy_with_stop(
+    raw_ticker: str,
+    quantity: int,
+    stop: float,
+    *,
+    ref_price: Optional[float] = None,
+    product: str = "margin",
+    source: str = "",
+    flatten_on_stop_failure: bool = True,
+) -> tuple[bool, str]:
+    """Market BUY followed by a protective stop-loss SELL, for unattended strategies.
+
+    If the stop is rejected it is retried once. If it still fails the position is
+    flattened with a market SELL (default) and a risk alert is raised; if even
+    that fails the kill switch is tripped so no further BUYs go out.
+
+    Returns (position_open_and_protected_or_open, message):
+      * True  — BUY accepted and stop placed (or unprotected and flatten failed: check broker!)
+      * False — BUY not placed, or it was flattened because the stop failed.
+    """
+    ok, msg, _ = place_buy_order(
+        raw_ticker, quantity, order_type="market", product=product, ref_price=ref_price, source=source,
+    )
+    if not ok:
+        return False, msg
+    ok_s, msg_s = False, ""
+    for _attempt in range(2):
+        ok_s, msg_s, _ = place_stoploss_sell(raw_ticker, quantity, trigger_price=stop, product=product, source=source)
+        if ok_s:
+            return True, f"{msg} Stop-loss placed: {msg_s}"
+    detail = f"{raw_ticker}: BUY {quantity} accepted but stop-loss @ {stop} failed twice ({msg_s})."
+    if not flatten_on_stop_failure:
+        risk_gate.alert("Unprotected position", detail + " Position left open — place a stop manually.")
+        return True, detail + " UNPROTECTED — place a stop manually."
+    ok_x, msg_x, _ = place_sell_order(raw_ticker, quantity, order_type="market", product=product, source=source)
+    if ok_x:
+        risk_gate.alert("Stop failed — position flattened", f"{detail} Emergency market SELL sent: {msg_x}")
+        return False, f"{detail} Position flattened (emergency SELL: {msg_x})."
+    risk_gate.trip_kill_switch(f"unprotected position {raw_ticker} x{quantity}; stop and exit both failed")
+    risk_gate.alert(
+        "UNPROTECTED POSITION — kill switch tripped",
+        f"{detail} Emergency SELL also failed ({msg_x}). New BUYs are blocked. Close it at the broker now.",
+    )
+    return True, f"{detail} Emergency SELL FAILED ({msg_x}) — UNPROTECTED, kill switch on."
 
 
 def _unwrap(resp: Any) -> tuple[list, Optional[str]]:

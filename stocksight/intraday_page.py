@@ -1684,12 +1684,12 @@ def _render_breeze_trade_panel(key: str) -> None:
         if st.button("🚀 Place BUY + Stop-loss", key=f"{key}_trade_send", disabled=not ready, use_container_width=True):
             ok_b, msg_b, _ = place_buy_order(
                 ticker, qty, order_type=("limit" if buy_type == "Limit" else "market"),
-                price=limit_price, product=product,
+                price=limit_price, product=product, ref_price=entry_ref or None, source="intraday_page",
             )
             (st.success if ok_b else st.error)(f"BUY: {msg_b}")
             if ok_b:
                 ok_s, msg_s, _ = place_stoploss_sell(
-                    ticker, qty, trigger_price=sl_trigger, product=product,
+                    ticker, qty, trigger_price=sl_trigger, product=product, source="intraday_page",
                 )
                 (st.success if ok_s else st.error)(f"Stop-loss SELL: {msg_s}")
                 if not ok_s:
@@ -2549,6 +2549,7 @@ def _render_breeze_sell_panel(
                 order_type="limit" if sell_type == "Limit" else "market",
                 price=limit_price,
                 product=product,
+                source="intraday_page",
             )
             if ok:
                 st.success(msg)

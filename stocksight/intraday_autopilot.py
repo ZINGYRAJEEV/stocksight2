@@ -291,18 +291,23 @@ def _execute_entry(
 
     if cfg.mode == "live" and cfg.live_orders_enabled:
         try:
-            from breeze_data import place_buy_order, place_stoploss_sell
+            from breeze_data import place_buy_with_stop
+            from risk_gate import trading_capital
         except ImportError:
             return False, "Breeze not available"
         if os.environ.get("AUTOPILOT_LIVE_CONFIRM", "").upper() != "YES":
             return False, "Set AUTOPILOT_LIVE_CONFIRM=YES for live autopilot orders"
         from paper_trading import suggest_quantity
 
-        qty = max(1, suggest_quantity(cash=500_000, entry=entry, stop=stop, risk_pct=cfg.risk_pct_per_trade))
-        ok, msg, _ = place_buy_order(r.raw_ticker, qty, order_type="market", product="margin")
-        if ok:
-            place_stoploss_sell(r.raw_ticker, qty, trigger_price=stop, product="margin")
-        return ok, msg
+        capital = trading_capital()
+        if capital is None:
+            return False, "Set STOCKSIGHT_TRADING_CAPITAL (or [risk] trading_capital) to size live orders"
+        qty = suggest_quantity(cash=capital, entry=entry, stop=stop, risk_pct=cfg.risk_pct_per_trade)
+        if qty < 1:
+            return False, f"Position size is 0 for capital {capital:,.0f} — skipped"
+        return place_buy_with_stop(
+            r.raw_ticker, qty, stop, ref_price=entry, product="margin", source=f"autopilot_{market}",
+        )
 
     return False, f"Unknown mode {cfg.mode}"
 
@@ -339,7 +344,7 @@ def _square_off_market(market: str, cfg: AutopilotConfig) -> list[str]:
             qty = int(float(row.get("quantity", 0) or 0))
             if qty > 0 and code:
                 raw = f"{code}.NS"
-                ok, msg, _ = place_sell_order(raw, qty, order_type="market", product="margin")
+                ok, msg, _ = place_sell_order(raw, qty, order_type="market", product="margin", source="autopilot_square_off")
                 msgs.append(msg if ok else f"{raw}: {msg}")
         return msgs
 

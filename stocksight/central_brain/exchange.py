@@ -176,9 +176,11 @@ def _execute_breeze(
     raw = symbol if "." in symbol else f"{symbol}.NS"
     qty = max(1, int(notional / max(price, 1e-9)))
     if side == "buy":
-        ok, msg, _ = place_buy_order(raw, qty, order_type="market", product="margin")
+        ok, msg, _ = place_buy_order(
+            raw, qty, order_type="market", product="margin", ref_price=price, source="central_brain",
+        )
     else:
-        ok, msg, _ = place_sell_order(raw, qty, order_type="market", product="margin")
+        ok, msg, _ = place_sell_order(raw, qty, order_type="market", product="margin", source="central_brain")
     return ok, msg, "live"
 
 

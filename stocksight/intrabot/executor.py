@@ -105,15 +105,17 @@ def _paper_square_off(market: str) -> list[str]:
 
 def _breeze_buy(raw: str, entry: float, stop: float, cfg: IntraBotConfig) -> tuple[bool, str]:
     try:
-        from breeze_data import place_buy_order, place_stoploss_sell
-        from intrabot.config import RISK
+        from breeze_data import place_buy_with_stop
+        from risk_gate import trading_capital
     except ImportError:
         return False, "Breeze not installed"
-    qty = max(1, suggest_quantity(500_000, entry, stop, cfg.risk))
-    ok, msg, _ = place_buy_order(raw, qty, order_type="market", product="margin")
-    if ok:
-        place_stoploss_sell(raw, qty, trigger_price=stop, product="margin")
-    return ok, msg
+    capital = trading_capital()
+    if capital is None:
+        return False, "Set STOCKSIGHT_TRADING_CAPITAL (or [risk] trading_capital) to size live orders"
+    qty = suggest_quantity(capital, entry, stop, cfg.risk)
+    if qty < 1:
+        return False, f"Position size is 0 for capital {capital:,.0f} — skipped"
+    return place_buy_with_stop(raw, qty, stop, ref_price=entry, product="margin", source="intrabot")
 
 
 def _breeze_square_off() -> list[str]:
@@ -130,7 +132,7 @@ def _breeze_square_off() -> list[str]:
         qty = int(float(row.get("quantity", 0) or 0))
         if qty > 0 and code:
             raw = f"{code}.NS"
-            ok, msg, _ = place_sell_order(raw, qty, order_type="market", product="margin")
+            ok, msg, _ = place_sell_order(raw, qty, order_type="market", product="margin", source="intrabot_square_off")
             msgs.append(msg if ok else f"{raw}: {msg}")
     return msgs
 
