@@ -55,6 +55,12 @@ class PositionTradingConfig:
     drawdown_multiplier_1: float = 0.75
     drawdown_level_2: float = 0.15
     drawdown_multiplier_2: float = 0.50
+    # ROC acceleration/deceleration overlay (disabled by default)
+    # When enabled: if ROC is positive but falling for `roc_accel_window` days,
+    # multiply TQQQ by `roc_accel_trim` before the trend breaks (take profits early).
+    use_roc_accel: bool = False
+    roc_accel_window: int = 3
+    roc_accel_trim: float = 0.6
 
     def parameter_hash(self) -> str:
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -115,6 +121,7 @@ def compute_indicators(ndx: pd.DataFrame, cfg: Optional[PositionTradingConfig] =
     out["SMA_REGIME"] = closes.rolling(cfg.ma_regime).mean()
     out["SMA_TREND"] = closes.rolling(cfg.ma_trend).mean()
     out["ROC"] = (closes / closes.shift(cfg.roc_period) - 1.0) * 100.0
+    out["ROC_CHANGE"] = out["ROC"].diff(cfg.roc_accel_window)  # dV/dt: >0 = accel, <0 = decel
     if "High" in ndx.columns and "Low" in ndx.columns:
         high = pd.to_numeric(ndx["High"], errors="coerce").reindex(closes.index)
         low = pd.to_numeric(ndx["Low"], errors="coerce").reindex(closes.index)
@@ -214,8 +221,10 @@ def apply_overlays(
     vix: Optional[float] = None,
     breadth_pct: Optional[float] = None,
     drawdown_multiplier: Optional[float] = None,
+    roc_pct: Optional[float] = None,
+    roc_change: Optional[float] = None,
 ) -> tuple[float, float, list[dict[str, str]]]:
-    """Apply breadth, VIX, then drawdown overlay, in that order."""
+    """Apply breadth, VIX, drawdown, then ROC-accel overlay, in that order."""
     overlays: list[dict[str, str]] = []
 
     if not _finite(breadth_pct):
@@ -255,6 +264,29 @@ def apply_overlays(
     else:
         overlays.append({"name": "drawdown", "status": "not_triggered", "detail": "No drawdown reduction active"})
 
+    if not cfg.use_roc_accel:
+        overlays.append({"name": "roc_accel", "status": "disabled", "detail": "ROC acceleration overlay off"})
+    elif not _finite(roc_pct) or not _finite(roc_change):
+        overlays.append({"name": "roc_accel", "status": "unavailable",
+                         "detail": "ROC or ROC_CHANGE missing; accel overlay skipped"})
+    elif float(roc_pct) <= 0:
+        overlays.append({"name": "roc_accel", "status": "not_triggered",
+                         "detail": f"ROC={float(roc_pct):.2f}% (not in bull territory; state machine handles this)"})
+    elif float(roc_change) < 0 and tqqq > 0:
+        tqqq *= cfg.roc_accel_trim
+        overlays.append({"name": "roc_accel", "status": "applied",
+                         "detail": (
+                             f"EXHAUSTION_WARNING: ROC={float(roc_pct):.2f}% positive but "
+                             f"decelerating {float(roc_change):+.2f}pp/{cfg.roc_accel_window}d "
+                             f"— TQQQ trimmed x{cfg.roc_accel_trim}"
+                         )})
+    else:
+        overlays.append({"name": "roc_accel", "status": "not_triggered",
+                         "detail": (
+                             f"CONFIRM_MOMENTUM: ROC={float(roc_pct):.2f}% and "
+                             f"accelerating {float(roc_change):+.2f}pp/{cfg.roc_accel_window}d"
+                         )})
+
     return _bounded(tqqq), _bounded(sqqq), overlays
 
 
@@ -269,6 +301,7 @@ def allocate_from_indicators(
     vix: Optional[float] = None,
     breadth_pct: Optional[float] = None,
     drawdown_multiplier: Optional[float] = None,
+    roc_change: Optional[float] = None,
 ) -> PositionAllocation:
     cfg = cfg or PositionTradingConfig()
     indicators = {
@@ -276,6 +309,7 @@ def allocate_from_indicators(
         "sma_regime": float(sma_regime) if _finite(sma_regime) else None,
         "sma_trend": float(sma_trend) if _finite(sma_trend) else None,
         "roc_pct": float(roc_pct) if _finite(roc_pct) else None,
+        "roc_change": float(roc_change) if _finite(roc_change) else None,
         "atr_pct": float(atr_pct) if _finite(atr_pct) else None,
         "vix": float(vix) if _finite(vix) else None,
         "breadth_pct": float(breadth_pct) if _finite(breadth_pct) else None,
@@ -288,7 +322,10 @@ def allocate_from_indicators(
         )
 
     state, base_tqqq, base_sqqq, reason = _classify(close, sma_regime, sma_trend, roc_pct, atr_pct, cfg)
-    tqqq, sqqq, overlays = apply_overlays(base_tqqq, base_sqqq, cfg, vix, breadth_pct, drawdown_multiplier)
+    tqqq, sqqq, overlays = apply_overlays(
+        base_tqqq, base_sqqq, cfg, vix, breadth_pct, drawdown_multiplier,
+        roc_pct=roc_pct, roc_change=roc_change,
+    )
     cash = _bounded(1.0 - tqqq - sqqq)
     reasoning = [f"{state}: {reason}"] + [f"{o['name']} [{o['status']}]: {o['detail']}" for o in overlays]
     return PositionAllocation(
@@ -322,9 +359,11 @@ def evaluate_position(
     if ind.empty:
         return allocate_from_indicators(None, np.nan, np.nan, np.nan, np.nan, np.nan, cfg)
     last = ind.iloc[-1]
+    roc_change = last["ROC_CHANGE"] if "ROC_CHANGE" in ind.columns else None
     return allocate_from_indicators(
         ind.index[-1], last["Close"], last["SMA_REGIME"], last["SMA_TREND"], last["ROC"], last["ATR_PCT"],
         cfg, vix, breadth_pct, drawdown_multiplier,
+        roc_change=float(roc_change) if _finite(roc_change) else None,
     )
 
 
@@ -502,6 +541,7 @@ def run_position_backtest(
     sma_regime = ind["SMA_REGIME"].to_numpy(dtype=float)
     sma_trend = ind["SMA_TREND"].to_numpy(dtype=float)
     roc = ind["ROC"].to_numpy(dtype=float)
+    roc_change_arr = ind["ROC_CHANGE"].to_numpy(dtype=float) if "ROC_CHANGE" in ind.columns else np.full(len(ind), np.nan)
     atr_pct = ind["ATR_PCT"].to_numpy(dtype=float)
     vix_values = align_close_to_index(vix, index).to_numpy(dtype=float)
     breadth_values = align_close_to_index(breadth, index).to_numpy(dtype=float)
@@ -536,7 +576,8 @@ def run_position_backtest(
     rebalances = 0
     state_days: dict[str, int] = {}
     overlay_days = {"breadth_applied": 0, "vix_applied": 0, "drawdown_applied": 0,
-                    "breadth_available": 0, "vix_available": 0}
+                    "breadth_available": 0, "vix_available": 0,
+                    "roc_accel_applied": 0, "roc_accel_available": 0}
     dates = [index[start]]
     equities = [equity]
     weight_rows = [(0.0, 0.0, 1.0)]
@@ -548,14 +589,19 @@ def run_position_backtest(
             vix=vix_values[k] if np.isfinite(vix_values[k]) else None,
             breadth_pct=breadth_values[k] if np.isfinite(breadth_values[k]) else None,
             drawdown_multiplier=level,
+            roc_change=float(roc_change_arr[k]) if np.isfinite(roc_change_arr[k]) else None,
         )
         decided[k] = (alloc.tqqq_target, alloc.sqqq_target)
         state_days[alloc.state] = state_days.get(alloc.state, 0) + 1
         for overlay in alloc.overlays:
             if overlay["status"] == "applied":
-                overlay_days[f"{overlay['name']}_applied"] += 1
+                key = f"{overlay['name']}_applied"
+                if key in overlay_days:
+                    overlay_days[key] += 1
             if overlay["name"] in ("breadth", "vix") and overlay["status"] != "unavailable":
                 overlay_days[f"{overlay['name']}_available"] += 1
+            if overlay["name"] == "roc_accel" and overlay["status"] not in ("disabled", "unavailable"):
+                overlay_days["roc_accel_available"] += 1
 
         held = decided.get(k - execution_delay_bars, (0.0, 0.0))
         for weight, is_real in ((held[0], tqqq_real[k + 1]), (held[1], sqqq_real[k + 1])):

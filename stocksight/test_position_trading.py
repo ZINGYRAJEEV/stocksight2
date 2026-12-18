@@ -134,7 +134,7 @@ class TestOverlays(unittest.TestCase):
     def test_overlays_compound_in_order(self):
         a = _alloc(breadth_pct=20.0, vix=40.0, drawdown_multiplier=0.75)
         self.assertAlmostEqual(a.tqqq_target, 1.0 * 0.5 * 0.5 * 0.75)
-        self.assertEqual([o["name"] for o in a.overlays], ["breadth", "vix", "drawdown"])
+        self.assertEqual([o["name"] for o in a.overlays], ["breadth", "vix", "drawdown", "roc_accel"])
 
     def test_breadth_and_vix_do_not_reduce_short(self):
         a = _alloc(close=90.0, sma50=95.0, roc=-4.0, atr=0.02, breadth_pct=10.0, vix=50.0)
@@ -161,6 +161,85 @@ class TestOverlays(unittest.TestCase):
         self.assertEqual((level, peak), (0.5, 100.0))
         level, peak = update_drawdown_level(101.0, peak, level, CFG)
         self.assertEqual((level, peak), (1.0, 101.0))
+
+
+class TestRocAccelOverlay(unittest.TestCase):
+    """ROC acceleration / deceleration overlay (dV/dt logic from the framework image)."""
+
+    _ACCEL_CFG = PositionTradingConfig(use_roc_accel=True, roc_accel_window=3, roc_accel_trim=0.6)
+
+    def _status(self, alloc, name):
+        return next(o["status"] for o in alloc.overlays if o["name"] == name)
+
+    def _detail(self, alloc, name):
+        return next(o["detail"] for o in alloc.overlays if o["name"] == name)
+
+    def test_disabled_by_default(self):
+        a = _alloc()
+        self.assertEqual(self._status(a, "roc_accel"), "disabled")
+
+    def test_roc_change_column_in_indicators(self):
+        """compute_indicators always produces ROC_CHANGE regardless of config."""
+        from position_trading_strategy import compute_indicators
+        closes = [100.0 + 0.3 * i for i in range(260)]
+        ndx = pd.DataFrame({"Close": closes, "High": [c + 1 for c in closes], "Low": [c - 1 for c in closes]})
+        ind = compute_indicators(ndx)
+        self.assertIn("ROC_CHANGE", ind.columns)
+        # First roc_accel_window + roc_period rows should be NaN (warm-up)
+        self.assertTrue(ind["ROC_CHANGE"].iloc[:23].isna().all())
+
+    def test_deceleration_trims_tqqq(self):
+        """EXHAUSTION_WARNING: ROC positive but falling → TQQQ × trim factor."""
+        a = allocate_from_indicators(
+            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
+            self._ACCEL_CFG, roc_change=-1.5,
+        )
+        self.assertEqual(self._status(a, "roc_accel"), "applied")
+        self.assertAlmostEqual(a.tqqq_target, 1.0 * 0.6)  # strong_bull_target × trim
+        self.assertIn("EXHAUSTION_WARNING", self._detail(a, "roc_accel"))
+
+    def test_acceleration_does_not_trim(self):
+        """CONFIRM_MOMENTUM: ROC positive and rising → TQQQ unchanged."""
+        a = allocate_from_indicators(
+            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
+            self._ACCEL_CFG, roc_change=+0.8,
+        )
+        self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
+        self.assertAlmostEqual(a.tqqq_target, 1.0)
+        self.assertIn("CONFIRM_MOMENTUM", self._detail(a, "roc_accel"))
+
+    def test_decel_only_in_bull_territory(self):
+        """State machine handles ROC ≤ 0 — the accel overlay must not double-count."""
+        # Bear state: roc < 0, below 200d SMA
+        a = allocate_from_indicators(
+            pd.Timestamp("2024-01-02"), 90.0, 100.0, 95.0, -3.0, 0.02,
+            self._ACCEL_CFG, roc_change=-2.0,
+        )
+        self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
+
+    def test_missing_roc_change_is_unavailable(self):
+        a = allocate_from_indicators(
+            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
+            self._ACCEL_CFG, roc_change=None,
+        )
+        self.assertEqual(self._status(a, "roc_accel"), "unavailable")
+
+    def test_decel_compounds_with_other_overlays(self):
+        """Deceleration trim stacks on top of breadth and VIX reductions."""
+        a = allocate_from_indicators(
+            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
+            self._ACCEL_CFG, breadth_pct=20.0, vix=40.0, roc_change=-1.0,
+        )
+        # strong_bull=1.0, breadth×0.5=0.5, vix×0.5=0.25, roc_accel×0.6=0.15
+        self.assertAlmostEqual(a.tqqq_target, 1.0 * 0.5 * 0.5 * 0.6)
+
+    def test_evaluate_position_passes_roc_change(self):
+        """evaluate_position extracts ROC_CHANGE and surfaces it in indicators."""
+        from position_trading_strategy import compute_indicators, evaluate_position
+        closes = [100.0 + 0.3 * i for i in range(260)]
+        ndx = pd.DataFrame({"Close": closes, "High": [c + 1 for c in closes], "Low": [c - 1 for c in closes]})
+        a = evaluate_position(ndx, cfg=self._ACCEL_CFG)
+        self.assertIn("roc_change", a.indicators)
 
 
 class TestSeriesEvaluation(unittest.TestCase):
