@@ -202,4 +202,42 @@ same commit as this report — guard now checks `cfg.roc_accel_trim < 1.0` befor
 
 ---
 
+---
+
+## Revision 2 — commit c410829 (same day)
+
+Applied all three recommended fixes:
+
+| Parameter | Rev 1 | Rev 2 |
+|---|---|---|
+| `roc_accel_window` | 3 | 10 |
+| `roc_accel_min_roc` | — (0) | 5.0 pp |
+| `roc_accel_min_change` | — (0) | 1.0 pp |
+
+**Fire rate:** 44.8% → **7.5%** of bullish days (483 of 6,469). The filters work — the
+signal is now genuinely selective.
+
+**Performance — Rev 2 still FAIL:**
+
+| Variant | CAGR | Sharpe | vs baseline |
+|---|---|---|---|
+| Baseline | +5.6% | 0.333 | — |
+| Rev 2 (trim=0.6) | +4.2% | 0.293 | −1.4 pp |
+| Rev 2 OOS (2014–) | +4.7% | 0.308 | −1.9 pp (base 6.6%) |
+
+Sub-period deltas all negative (−1.1pp to −3.4pp). Trim sweep confirms the same
+monotone relationship: trim=1.0 exactly reproduces baseline; every lower trim hurts.
+
+**Conclusion:** Reducing the fire rate from 44.8% to 7.5% changes the quantity of
+wrong signals but not the direction. When the filtered signal fires (ROC > 5%,
+falling > 1pp over 10 days), TQQQ subsequent returns remain positive on average —
+the market continues to rise after what looks like deceleration. The concept of
+pre-emptive trimming on momentum deceleration alone is not supported by 40 years
+of NDX history. A secondary confirmation (VIX spike, breadth collapse, or price
+structure break) would be required before this overlay adds value.
+
+**Overlay remains off by default (`use_roc_accel=False`). Do not enable.**
+
+---
+
 *This is research, not investment advice. Backtests overstate live results.*
