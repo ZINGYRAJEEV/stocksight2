@@ -11,7 +11,7 @@ import streamlit as st
 from position_trading_execution import ExecutionConfig, validate_execution_config
 from position_trading_paper import account_summary, default_account_path, load_account
 from position_trading_provider import PolygonPositionProvider, YahooPositionProvider
-from position_trading_screener import run_position_command
+from position_trading_screener import run_position_command, run_position_in_app
 from position_trading_strategy import (
     PositionTradingConfig,
     compute_indicators,
@@ -25,6 +25,10 @@ _SECTION_BACKTEST = "📈 Dry-Run Backtest (±3x Proxy)"
 _SECTION_REAL_ETF = "🧪 Real-ETF Validation"
 _SECTION_PAPER = "📝 Paper Account"
 _SECTIONS = (_SECTION_SIGNAL, _SECTION_BACKTEST, _SECTION_REAL_ETF, _SECTION_PAPER)
+
+_RUNNER_IN_APP = "⚡ In-app (run directly on screen)"
+_RUNNER_CLI = "💻 CLI subprocess (scripts/run_position_trading.py)"
+_RUNNERS = (_RUNNER_IN_APP, _RUNNER_CLI)
 
 _ACTION_SPECS = (
     {
@@ -58,6 +62,210 @@ _ACTION_SPECS = (
         "description": "Advances the local paper ledger (`$100k` initial cash) to the latest close at real ETF prices. No-op if already current.",
     },
 )
+
+
+_WORKFLOW_STEPS = (
+    {
+        "id": "refresh",
+        "num": 1,
+        "label": "🔄 Refresh data",
+        "when": "After the 4:00 pm ET close",
+        "tip": "Pull today's ^NDX and ^VIX closes so the signal uses the final bar.",
+    },
+    {
+        "id": "review",
+        "num": 2,
+        "label": "👀 Review signal",
+        "when": "Check state & overlays",
+        "tip": "Opens the Signal section: read State, target TQQQ/SQQQ/Cash and the overlay table.",
+    },
+    {
+        "id": "screener",
+        "num": 3,
+        "label": "🎯 Get share deltas",
+        "when": "Before the next close",
+        "tip": "Runs the dry-run screener: live TQQQ/SQQQ prices → exact shares to buy/sell.",
+    },
+    {
+        "id": "orders",
+        "num": 4,
+        "label": "🧾 Orders placed",
+        "when": "At your broker (manual)",
+        "tip": "Place the share deltas yourself near the close, then confirm here. This screen never sends orders.",
+    },
+    {
+        "id": "paper",
+        "num": 5,
+        "label": "📝 Record paper",
+        "when": "Log the day",
+        "tip": "Steps the local paper ledger to the latest close so NAV and drawdown protection stay current.",
+    },
+)
+_WORKFLOW_DAILY_IDS = tuple(step["id"] for step in _WORKFLOW_STEPS)
+
+
+def _wf_state() -> dict:
+    """Today's workflow checklist (resets automatically on a new calendar day)."""
+    today = datetime.now().date().isoformat()
+    state = st.session_state.get("pt_workflow")
+    if not state or state.get("date") != today:
+        state = {"date": today, "done": []}
+        st.session_state["pt_workflow"] = state
+    return state
+
+
+def _wf_mark(step_id: str) -> None:
+    state = _wf_state()
+    if step_id not in state["done"]:
+        state["done"].append(step_id)
+
+
+def _screener_trade_moves(entry: dict | None) -> list[str] | None:
+    """None = screener not run yet; [] = no trade needed; otherwise e.g. ['TQQQ +12', 'SQQQ -40']."""
+    if not entry or not entry.get("result", {}).get("ok"):
+        return None
+    moves = []
+    for row in entry["result"].get("payload", {}).get("paper_share_deltas") or []:
+        try:
+            delta = int(row.get("delta") or 0)
+        except (TypeError, ValueError):
+            continue
+        if delta:
+            moves.append(f"{row.get('symbol')} {delta:+,d}")
+    return moves
+
+
+def _workflow_dot(done: set[str], next_id: str | None, trade_moves: list[str] | None) -> str:
+    """Graphviz DOT for the daily workflow; finished steps are green, the next step is amber."""
+
+    def node(node_id: str, label: str, status_id: str | None = None, shape: str = "box") -> str:
+        status_id = status_id or node_id
+        if status_id in done:
+            fill, border, pen, label = "#d1fae5", "#059669", "1.5", f"✓ {label}"
+        elif status_id == next_id:
+            fill, border, pen, label = "#fef3c7", "#d97706", "3", f"▶ {label}"
+        else:
+            fill, border, pen = "#f3f4f6", "#9ca3af", "1.2"
+        style = "filled" if shape == "diamond" else "rounded,filled"
+        return (
+            f'{node_id} [label="{label}", shape={shape}, style="{style}", fillcolor="{fill}", '
+            f'color="{border}", penwidth={pen}, fontcolor="#111827"];'
+        )
+
+    if trade_moves is None:
+        decision = "Any share\\ndelta ≠ 0?"
+    elif trade_moves:
+        decision = "Any share\\ndelta ≠ 0?\\n→ YES"
+    else:
+        decision = "Any share\\ndelta ≠ 0?\\n→ NO"
+    orders_label = "4. Place orders at broker\\n" + (", ".join(trade_moves) if trade_moves else "(near the close)")
+    # Step 4 completes through whichever branch applies today.
+    orders_status = "orders" if trade_moves != [] else "__orders_branch"
+    hold_status = "orders" if trade_moves == [] else "__hold_branch"
+    yes_style = 'color="#d97706", penwidth=2' if trade_moves else 'color="#6b7280"'
+    no_style = 'color="#d97706", penwidth=2' if trade_moves == [] else 'color="#6b7280"'
+
+    lines = [
+        "digraph workflow {",
+        'rankdir=LR; bgcolor="transparent"; nodesep=0.35; ranksep=0.45;',
+        'node [fontname="Helvetica", fontsize=11, margin="0.15,0.08"];',
+        'edge [color="#6b7280", fontcolor="#6b7280", fontname="Helvetica", fontsize=10];',
+        'start [label="Market closed\\n(≥ 4:00 pm ET)", shape=oval, style=filled, fillcolor="#e0e7ff", '
+        'color="#6366f1", fontcolor="#111827"];',
+        node("refresh", "1. Refresh data\\n(^NDX, ^VIX)"),
+        node("review", "2. Review signal\\nstate · targets · overlays"),
+        node("screener", "3. Run screener\\n→ share deltas"),
+        node("decision", decision, status_id="screener", shape="diamond"),
+        node("orders", orders_label, status_id=orders_status),
+        node("hold", "4. Hold — no trade\\n(confirm)", status_id=hold_status),
+        node("paper", "5. Step paper ledger\\n(record the day)"),
+        'done [label="Done for today", shape=oval, style=filled, fillcolor="#e0e7ff", color="#6366f1", fontcolor="#111827"];',
+        'weekly [label="Weekly (e.g. Friday):\\nbacktest + real-ETF\\nvalidation", shape=note, style=filled, '
+        'fillcolor="#f5f3ff", color="#8b5cf6", fontcolor="#111827"];',
+        "start -> refresh -> review -> screener -> decision;",
+        f'decision -> orders [label="yes", {yes_style}];',
+        f'decision -> hold [label="no", {no_style}];',
+        "orders -> paper; hold -> paper; paper -> done;",
+        'done -> weekly [style=dashed, color="#8b5cf6"];',
+        "}",
+    ]
+    return "\n".join(lines)
+
+
+def _render_workflow_guide(screener_entry: dict | None) -> dict[str, bool]:
+    """Flowchart + step buttons for the daily routine. Returns which workflow buttons were clicked."""
+    state = _wf_state()
+    done = set(state["done"])
+    trade_moves = _screener_trade_moves(screener_entry)
+    next_id = next((sid for sid in _WORKFLOW_DAILY_IDS if sid not in done), None)
+    wf_clicked: dict[str, bool] = {}
+
+    with st.expander("🗺️ How to trade using this screen (daily workflow)", expanded=True):
+        progress = sum(sid in done for sid in _WORKFLOW_DAILY_IDS)
+        st.progress(
+            progress / len(_WORKFLOW_DAILY_IDS),
+            text=(
+                f"Today's checklist: {progress}/{len(_WORKFLOW_DAILY_IDS)} done"
+                + ("  ·  ✅ All done for today" if next_id is None else "")
+            ),
+        )
+        st.graphviz_chart(_workflow_dot(done, next_id, trade_moves), use_container_width=True)
+        st.caption("Click the steps in order (1 → 5). The highlighted button is your next step; finished steps turn green above.")
+
+        cols = st.columns(len(_WORKFLOW_STEPS))
+        for col, step in zip(cols, _WORKFLOW_STEPS):
+            sid = step["id"]
+            label = f"{step['num']} · {step['label']}"
+            help_text = step["tip"]
+            disabled = False
+            if sid == "orders":
+                if trade_moves is None:
+                    disabled = "screener" not in done
+                    help_text += " Run step 3 first to see what to trade."
+                elif trade_moves:
+                    label = "4 · 🧾 Mark orders placed"
+                    help_text = f"Trade today: {', '.join(trade_moves)}. Place these at your broker, then click to confirm."
+                else:
+                    label = "4 · ✋ Confirm no trade"
+                    help_text = "All share deltas are 0: hold positions today. Click to confirm."
+            with col:
+                with st.container(border=True):
+                    wf_clicked[sid] = st.button(
+                        label,
+                        key=f"pt_wf_{sid}",
+                        help=help_text,
+                        type="primary" if sid == next_id else "secondary",
+                        disabled=disabled,
+                        use_container_width=True,
+                    )
+                    status = "✅ Done" if sid in done else ("➡️ Next" if sid == next_id else "⏳ Pending")
+                    st.caption(f"**{status}** · {step['when']}")
+
+        w1, w2, w3 = st.columns([2, 2, 1])
+        with w1:
+            wf_clicked["backtest"] = st.button(
+                "📈 Weekly · Run backtest" + (" ✓" if "backtest" in done else ""),
+                key="pt_wf_backtest",
+                help="Sanity-check the rules on full NDX history (±3× proxy). Once a week is enough.",
+                use_container_width=True,
+            )
+        with w2:
+            wf_clicked["real_etf"] = st.button(
+                "🧪 Weekly · Validate on real ETFs" + (" ✓" if "real_etf" in done else ""),
+                key="pt_wf_real_etf",
+                help="Compare the proxy against actual TQQQ/SQQQ history to confirm tracking is still sane.",
+                use_container_width=True,
+            )
+        with w3:
+            if st.button("↺ Reset today", key="pt_wf_reset", help="Clear today's checklist and start over.", use_container_width=True):
+                state["done"] = []
+
+    if wf_clicked.get("review"):
+        _wf_mark("review")
+        st.session_state["pt_nav_section"] = _SECTION_SIGNAL
+    if wf_clicked.get("orders"):
+        _wf_mark("orders")
+    return wf_clicked
 
 
 def _safe_import_ui_helpers():
@@ -231,7 +439,95 @@ def _render_command_error(result: dict) -> None:
     st.code(" ".join(result.get("command") or []))
 
 
-def _render_signal_section(allocation, screener_entry: dict | None) -> None:
+def _runner_badge(entry: dict) -> str:
+    runner = entry.get("runner") or entry.get("result", {}).get("runner", "cli")
+    return "⚡ in-app" if runner == "in_app" else "💻 CLI"
+
+
+def _run_position_action(
+    *,
+    action: str,
+    runner_mode: str,
+    etf_source: str,
+    breadth_pct: float | None,
+    account_value: float,
+    execution_mode: str,
+    kill_switch: bool,
+    ndx,
+    vix_df,
+    provider: YahooPositionProvider,
+    switch_section: bool = True,
+) -> None:
+    """Execute one position-trading action via the chosen runner and persist to session_state."""
+    is_in_app = runner_mode == _RUNNER_IN_APP
+    flags = {
+        "screener": dict(backtest=False, real_etfs=False, paper_step=False),
+        "backtest": dict(backtest=True, real_etfs=False, paper_step=False),
+        "real_etf": dict(backtest=False, real_etfs=True, paper_step=False),
+        "paper": dict(backtest=False, real_etfs=False, paper_step=True),
+    }[action]
+    spinner_text = {
+        "screener": "Running dry-run screener...",
+        "backtest": "Running dry-run backtest...",
+        "real_etf": f"Running real-ETF validation ({etf_source})...",
+        "paper": "Stepping the paper account to the latest close...",
+    }[action]
+
+    with st.spinner(spinner_text):
+        if is_in_app:
+            result = run_position_in_app(
+                **flags,
+                etf_source=etf_source,
+                breadth_pct=breadth_pct,
+                account_value=account_value,
+                mode=execution_mode,
+                kill_switch_on=kill_switch,
+                ndx=ndx,
+                vix_df=vix_df,
+                provider=provider,
+                paper_cash=account_value,
+            )
+        else:
+            result = run_position_command(
+                **flags,
+                etf_source=etf_source,
+                breadth_pct=breadth_pct,
+            )
+
+    ran_at = datetime.now().strftime("%H:%M:%S")
+    runner_tag = result.get("runner", "in_app" if is_in_app else "cli")
+    target_section = {
+        "screener": _SECTION_SIGNAL,
+        "backtest": _SECTION_BACKTEST,
+        "real_etf": _SECTION_REAL_ETF,
+        "paper": _SECTION_PAPER,
+    }[action]
+    if action == "screener":
+        st.session_state["pt_screener_result"] = {"result": result, "ran_at": ran_at, "runner": runner_tag}
+    elif action == "backtest":
+        st.session_state["pt_backtest_result"] = {"result": result, "ran_at": ran_at, "runner": runner_tag}
+    elif action == "real_etf":
+        st.session_state["pt_real_result"] = {
+            "result": result,
+            "etf_source": etf_source,
+            "ran_at": ran_at,
+            "runner": runner_tag,
+        }
+    elif action == "paper":
+        st.session_state["pt_paper_status"] = {
+            "ok": result["ok"],
+            "applied": bool(result.get("payload", {}).get("paper_account", {}).get("applied")) if result["ok"] else False,
+            "result": result,
+            "ran_at": ran_at,
+            "runner": runner_tag,
+        }
+    if result.get("ok"):
+        _wf_mark(action)
+    if switch_section:
+        st.session_state["pt_nav_section"] = target_section
+
+
+def _render_signal_section(allocation, screener_entry: dict | None, run_inline) -> None:
     st.subheader(f"Today's allocation · State: {allocation.state}")
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("Regime", allocation.regime)
@@ -250,15 +546,21 @@ def _render_signal_section(allocation, screener_entry: dict | None) -> None:
         st.write("\n".join(f"- {line}" for line in allocation.reasoning))
 
     st.divider()
-    st.subheader("Dry-run screener output (share deltas)")
+    head_col, btn_col = st.columns([3, 1])
+    with head_col:
+        st.subheader("Dry-run screener output (share deltas)")
+    with btn_col:
+        if st.button("🎯 Run screener here", key="pt_inline_screener", use_container_width=True):
+            run_inline("screener")
+            st.rerun()
     if not screener_entry:
         st.info(
-            "Click **🎯 Run dry-run screener** above to fetch current `TQQQ`/`SQQQ` prices and compute exact share "
-            "deltas against your paper account (or `$100,000` with zero holdings if no paper ledger exists yet)."
+            "Click **🎯 Run dry-run screener** above (or **🎯 Run screener here**) to fetch current `TQQQ`/`SQQQ` "
+            "prices and compute exact share deltas against your paper account or reference notional."
         )
         return
     result = screener_entry["result"]
-    st.caption(f"Last run at {screener_entry['ran_at']} · read-only dry-run")
+    st.caption(f"Last run at {screener_entry['ran_at']} · {_runner_badge(screener_entry)} · read-only dry-run")
     if result["ok"]:
         payload = result["payload"]
         basis = (payload.get("inputs") or {}).get("share_deltas_basis")
@@ -275,17 +577,23 @@ def _render_signal_section(allocation, screener_entry: dict | None) -> None:
         _render_command_error(result)
 
 
-def _render_backtest_section(backtest_entry: dict | None) -> None:
-    st.subheader("Dry-run backtest (±3× NDX proxy)")
+def _render_backtest_section(backtest_entry: dict | None, run_inline) -> None:
+    head_col, btn_col = st.columns([3, 1])
+    with head_col:
+        st.subheader("Dry-run backtest (±3× NDX proxy)")
+    with btn_col:
+        if st.button("📈 Run backtest here", key="pt_inline_backtest", use_container_width=True):
+            run_inline("backtest")
+            st.rerun()
     st.caption(
         "Uses full `^NDX` history after the 200-day SMA warm-up with synthetic `+3×`/`-3×` NDX daily returns, "
         "1-bar execution delay (next close), `0.15%` cost per traded ETF weight, VIX filter, and strategy drawdown protection."
     )
     if not backtest_entry:
-        st.info("Click **📈 Run dry-run backtest** above to run the full-history proxy simulation and research diagnostics.")
+        st.info("Click **📈 Run dry-run backtest** above (or **📈 Run backtest here**) to run the full-history simulation.")
         return
     result = backtest_entry["result"]
-    st.caption(f"Last run at {backtest_entry['ran_at']}")
+    st.caption(f"Last run at {backtest_entry['ran_at']} · {_runner_badge(backtest_entry)}")
     if result["ok"]:
         payload = result["payload"]
         _render_backtest(payload.get("backtest") or {})
@@ -296,17 +604,26 @@ def _render_backtest_section(backtest_entry: dict | None) -> None:
         _render_command_error(result)
 
 
-def _render_real_etf_section(real_entry: dict | None, etf_source: str) -> None:
-    st.subheader("Real-ETF validation (actual TQQQ / SQQQ)")
+def _render_real_etf_section(real_entry: dict | None, etf_source: str, run_inline) -> None:
+    head_col, btn_col = st.columns([3, 1])
+    with head_col:
+        st.subheader("Real-ETF validation (actual TQQQ / SQQQ)")
+    with btn_col:
+        if st.button("🧪 Run validation here", key="pt_inline_real_etf", use_container_width=True):
+            run_inline("real_etf")
+            st.rerun()
     st.caption(
         f"Current sidebar source: **{etf_source}**. Starts where both `TQQQ` and `SQQQ` have data, runs the same "
         "v2.0 rules on real ETF returns, and compares side-by-side against the `±3×` proxy over the identical window."
     )
     if not real_entry:
-        st.info("Click **🧪 Run real-ETF validation** above to validate the strategy on actual `TQQQ` / `SQQQ` price history.")
+        st.info("Click **🧪 Run real-ETF validation** above (or **🧪 Run validation here**) to validate on actual `TQQQ`/`SQQQ` history.")
         return
     result = real_entry["result"]
-    st.caption(f"Last run at {real_entry['ran_at']} · source `{real_entry.get('etf_source', etf_source)}`")
+    st.caption(
+        f"Last run at {real_entry['ran_at']} · {_runner_badge(real_entry)} · "
+        f"source `{real_entry.get('etf_source', etf_source)}`"
+    )
     if result["ok"]:
         payload = result["payload"]
         _render_backtest(
@@ -321,8 +638,14 @@ def _render_real_etf_section(real_entry: dict | None, etf_source: str) -> None:
         _render_command_error(result)
 
 
-def _render_paper_section(paper_status: dict | None) -> None:
-    st.subheader("Paper account (local ledger)")
+def _render_paper_section(paper_status: dict | None, run_inline) -> None:
+    head_col, btn_col = st.columns([3, 1])
+    with head_col:
+        st.subheader("Paper account (local ledger)")
+    with btn_col:
+        if st.button("📝 Step paper here", key="pt_inline_paper", use_container_width=True):
+            run_inline("paper")
+            st.rerun()
     st.caption(
         "Tracks a persistent local JSON ledger (`output/position_trading_paper/account.json`) starting at `$100,000` cash. "
         "Each step marks NAV at actual `TQQQ`/`SQQQ` closes, updates drawdown protection, and rebalances near the close."
@@ -330,9 +653,10 @@ def _render_paper_section(paper_status: dict | None) -> None:
     if paper_status:
         if paper_status["ok"]:
             applied = paper_status["applied"]
+            badge = _runner_badge(paper_status)
             (st.success if applied else st.info)(
-                f"Paper account stepped to the latest close (at {paper_status['ran_at']})."
-                if applied else f"Already up to date for the latest close; nothing changed (checked at {paper_status['ran_at']})."
+                f"Paper account stepped to the latest close ({badge} at {paper_status['ran_at']})."
+                if applied else f"Already up to date for the latest close; nothing changed ({badge} at {paper_status['ran_at']})."
             )
         else:
             _render_command_error(paper_status["result"])
@@ -348,6 +672,26 @@ def render_position_trading_page() -> None:
     inject_css, page_audience_note, safe_set_page_config = _safe_import_ui_helpers()
     safe_set_page_config(page_title="Position Trading | StockSight", page_icon="🧭", layout="wide")
     inject_css()
+    st.markdown(
+        """
+        <style>
+        section.main [data-testid="stMetricValue"] > div {
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: clip !important;
+            font-size: clamp(1.25rem, 1.9vw, 1.95rem) !important;
+            line-height: 1.2 !important;
+        }
+        section.main .stButton > button {
+            padding: 10px 12px !important;
+            letter-spacing: 0.4px !important;
+            white-space: normal !important;
+            line-height: 1.25 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.title("🧭 NDX Systematic Position Trading (v2.0 rules)")
     page_audience_note(
@@ -373,12 +717,14 @@ def render_position_trading_page() -> None:
         value=True,
         help="Safety lock preventing live order routing even if live mode were configured.",
     )
-    st.sidebar.number_input(
-        "Reference notional (USD)",
-        min_value=1_000.0,
-        value=100_000.0,
-        step=10_000.0,
-        help="Reference capital shown for context. CLI backtests and new paper accounts start at $100,000 by default.",
+    account_value = float(
+        st.sidebar.number_input(
+            "Reference notional (USD)",
+            min_value=1_000.0,
+            value=100_000.0,
+            step=10_000.0,
+            help="Used in In-app mode for backtest initial capital and initial paper/screener reference. CLI subprocess defaults to $100,000.",
+        )
     )
     use_breadth = st.sidebar.checkbox(
         "Provide Nasdaq breadth manually",
@@ -405,8 +751,19 @@ def render_position_trading_page() -> None:
         )
 
     st.session_state.setdefault("pt_nav_section", _SECTION_SIGNAL)
+    st.session_state.setdefault("pt_runner_mode", _RUNNER_IN_APP)
+
+    workflow_before = tuple(_wf_state()["done"])
+    wf_clicked = _render_workflow_guide(st.session_state.get("pt_screener_result"))
 
     st.markdown("### Actions & what each button does")
+    runner_mode = st.radio(
+        "Execution engine",
+        _RUNNERS,
+        horizontal=True,
+        key="pt_runner_mode",
+        help="Choose whether buttons run directly inside this screen (fast, uses loaded data & sidebar notional) or via the CLI script.",
+    )
     clicked: dict[str, bool] = {}
     for row_start in range(0, len(_ACTION_SPECS), 3):
         row_specs = _ACTION_SPECS[row_start : row_start + 3]
@@ -421,20 +778,29 @@ def render_position_trading_page() -> None:
                         use_container_width=True,
                     )
                     st.caption(spec["description"])
+    for action_id in ("refresh", "screener", "backtest", "real_etf", "paper"):
+        clicked[action_id] = clicked[action_id] or bool(wf_clicked.get(action_id))
 
     exec_cfg = ExecutionConfig(mode=execution_mode, kill_switch=kill_switch)
     _, reason = validate_execution_config(exec_cfg)
-    with st.expander("🛠️ CLI equivalents & execution status", expanded=False):
-        st.caption(f"Execution: **{execution_mode}** · {reason} · Real-ETF source: **{etf_source}**")
+    breadth_flag = f" --breadth-pct {breadth_pct:g}" if breadth_pct is not None else ""
+    etf_flag = f" --etf-source {etf_source}" if etf_source != "yahoo" else ""
+    notional_flag = f" --account {account_value:g}" if account_value != 100_000.0 else ""
+    with st.expander("🛠️ CLI version commands & execution status", expanded=False):
+        st.caption(
+            f"Active runner: **{runner_mode}** · Execution: **{execution_mode}** ({reason}) · "
+            f"Real-ETF source: **{etf_source}**"
+        )
         st.code(
-            "python scripts/run_position_trading.py --once --mode dry_run\n"
-            "python scripts/run_position_trading.py --once --backtest --mode dry_run\n"
-            "python scripts/run_position_trading.py --once --real-etfs --mode dry_run\n"
-            "python scripts/run_position_trading.py --once --paper-step --mode dry_run",
+            f"python scripts/run_position_trading.py --once --mode dry_run{notional_flag}{breadth_flag}\n"
+            f"python scripts/run_position_trading.py --once --backtest --mode dry_run{notional_flag}{breadth_flag}\n"
+            f"python scripts/run_position_trading.py --once --real-etfs --mode dry_run{etf_flag}{notional_flag}{breadth_flag}\n"
+            f"python scripts/run_position_trading.py --once --paper-step --mode dry_run{breadth_flag}",
             language="bash",
         )
 
-    provider = YahooPositionProvider(Path("output") / "position_trading_cache")
+    repo_root = Path(__file__).resolve().parents[1]
+    provider = YahooPositionProvider(repo_root / "output" / "position_trading_cache")
     try:
         ndx = provider.fetch("^NDX", period="max", force=clicked["refresh"])
     except Exception as exc:
@@ -461,48 +827,33 @@ def render_position_trading_page() -> None:
 
     date_label = str(allocation.date.date()) if allocation.date is not None else "n/a"
 
+    def _trigger(action: str, switch_section: bool = True) -> None:
+        _run_position_action(
+            action=action,
+            runner_mode=runner_mode,
+            etf_source=etf_source,
+            breadth_pct=breadth_pct,
+            account_value=account_value,
+            execution_mode=execution_mode,
+            kill_switch=kill_switch,
+            ndx=ndx,
+            vix_df=vix_df,
+            provider=provider,
+            switch_section=switch_section,
+        )
+
+    def _trigger_inline(action: str) -> None:
+        _trigger(action, switch_section=False)
+
     if clicked["refresh"]:
         st.success(f"Refreshed `^NDX` and `^VIX` daily cache (latest close: {date_label}).")
         st.session_state["pt_nav_section"] = _SECTION_SIGNAL
+        st.session_state["pt_last_refresh"] = datetime.now().strftime("%H:%M:%S")
+        _wf_mark("refresh")
 
-    if clicked["screener"]:
-        with st.spinner("Running the fixed dry-run screener command..."):
-            result = run_position_command(backtest=False, breadth_pct=breadth_pct)
-        st.session_state["pt_screener_result"] = {
-            "result": result,
-            "ran_at": datetime.now().strftime("%H:%M:%S"),
-        }
-        st.session_state["pt_nav_section"] = _SECTION_SIGNAL
-
-    if clicked["backtest"]:
-        with st.spinner("Running the fixed dry-run backtest command..."):
-            result = run_position_command(backtest=True, breadth_pct=breadth_pct)
-        st.session_state["pt_backtest_result"] = {
-            "result": result,
-            "ran_at": datetime.now().strftime("%H:%M:%S"),
-        }
-        st.session_state["pt_nav_section"] = _SECTION_BACKTEST
-
-    if clicked["real_etf"]:
-        with st.spinner(f"Running the real-ETF validation backtest ({etf_source})..."):
-            result = run_position_command(real_etfs=True, etf_source=etf_source, breadth_pct=breadth_pct)
-        st.session_state["pt_real_result"] = {
-            "result": result,
-            "etf_source": etf_source,
-            "ran_at": datetime.now().strftime("%H:%M:%S"),
-        }
-        st.session_state["pt_nav_section"] = _SECTION_REAL_ETF
-
-    if clicked["paper"]:
-        with st.spinner("Stepping the paper account to the latest close..."):
-            result = run_position_command(paper_step=True, breadth_pct=breadth_pct)
-        st.session_state["pt_paper_status"] = {
-            "ok": result["ok"],
-            "applied": bool(result.get("payload", {}).get("paper_account", {}).get("applied")) if result["ok"] else False,
-            "result": result,
-            "ran_at": datetime.now().strftime("%H:%M:%S"),
-        }
-        st.session_state["pt_nav_section"] = _SECTION_PAPER
+    for action_id in ("screener", "backtest", "real_etf", "paper"):
+        if clicked[action_id]:
+            _trigger(action_id)
 
     st.markdown("### Latest market snapshot")
     c1, c2, c3 = st.columns(3)
@@ -514,7 +865,9 @@ def render_position_trading_page() -> None:
     c5.metric("ATR(20) / Close", "n/a" if values.get("atr_pct") is None else f"{values['atr_pct']:.2%}")
     c6.metric("VIX", _fmt("vix", "{:.1f}"))
     st.caption(
-        f"Data as of **{date_label}** · State **{allocation.state}** · "
+        f"Data as of **{date_label}** · "
+        + (f"Force-refreshed at {st.session_state['pt_last_refresh']} · " if st.session_state.get("pt_last_refresh") else "")
+        + f"State **{allocation.state}** · "
         f"Target: **TQQQ {allocation.tqqq_target:.0%} / SQQQ {allocation.sqqq_target:.0%} / Cash {allocation.cash_target:.0%}**"
     )
 
@@ -529,10 +882,14 @@ def render_position_trading_page() -> None:
     )
 
     if active_section == _SECTION_SIGNAL:
-        _render_signal_section(allocation, st.session_state.get("pt_screener_result"))
+        _render_signal_section(allocation, st.session_state.get("pt_screener_result"), _trigger_inline)
     elif active_section == _SECTION_BACKTEST:
-        _render_backtest_section(st.session_state.get("pt_backtest_result"))
+        _render_backtest_section(st.session_state.get("pt_backtest_result"), _trigger_inline)
     elif active_section == _SECTION_REAL_ETF:
-        _render_real_etf_section(st.session_state.get("pt_real_result"), etf_source)
+        _render_real_etf_section(st.session_state.get("pt_real_result"), etf_source, _trigger_inline)
     else:
-        _render_paper_section(st.session_state.get("pt_paper_status"))
+        _render_paper_section(st.session_state.get("pt_paper_status"), _trigger_inline)
+
+    # The flowchart is drawn before actions run; redraw once so it reflects steps completed in this run.
+    if tuple(_wf_state()["done"]) != workflow_before:
+        st.rerun()
