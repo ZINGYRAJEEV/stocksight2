@@ -93,3 +93,34 @@ def tier_weights(held: pd.Series) -> pd.DataFrame:
     for tier, sym in ((1, "QQQ"), (2, "QLD"), (3, "TQQQ")):
         w.loc[held == tier, sym] = 1.0
     return w
+
+
+def dual_source_decision(etoro_close: pd.Series, reference_close: pd.Series, cfg: V3Config | None = None) -> dict:
+    """Compute today's v3 decision from eToro prices and from a reference source; confirm only if they agree.
+
+    eToro history is short (~1000 sessions) and its index CFD trades at weekends, so weekend bars are
+    removed and both series are cut to common sessions. Unknown (too little data, different last date)
+    is never a confirmation.
+    """
+    cfg = cfg or V3Config()
+    e = pd.to_numeric(etoro_close, errors="coerce").dropna()
+    r = pd.to_numeric(reference_close, errors="coerce").dropna()
+    e = e[pd.DatetimeIndex(e.index).dayofweek < 5]
+    out = {"confirmed": False, "etoro_tier": None, "reference_tier": None, "date": None, "reason": ""}
+    if e.empty or r.empty:
+        out["reason"] = "missing data"
+        return out
+    if e.index[-1] != r.index[-1]:
+        out["reason"] = f"last dates differ: eToro {e.index[-1].date()} vs reference {r.index[-1].date()}"
+        return out
+    need = cfg.trend_window + cfg.vol_window + 1
+    if len(e) < need:
+        out["reason"] = f"eToro history too short ({len(e)} < {need} sessions)"
+        return out
+    de = held_tiers(e, cfg).iloc[-1]
+    dr = held_tiers(r.loc[r.index >= e.index[0]], cfg).iloc[-1]
+    out.update(etoro_tier=int(de["desired"]), reference_tier=int(dr["desired"]), date=e.index[-1])
+    out["confirmed"] = out["etoro_tier"] == out["reference_tier"]
+    out["reason"] = "sources agree" if out["confirmed"] else (
+        f"sources disagree: eToro {TIER_INSTRUMENT[out['etoro_tier']]} vs reference {TIER_INSTRUMENT[out['reference_tier']]}")
+    return out

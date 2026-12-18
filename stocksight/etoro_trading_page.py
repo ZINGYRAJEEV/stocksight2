@@ -56,7 +56,8 @@ def _order_form(client: EtoroClient) -> None:
         size_mode = c3.radio("Size by", ["USD amount", "Units"])
         c4, c5, c6, c7 = st.columns(4)
         size = c4.number_input("Amount / units", min_value=0.0, value=100.0, step=10.0)
-        leverage = c5.number_input("Leverage", min_value=1, max_value=20, value=1, step=1)
+        leverage = c5.number_input("Leverage", min_value=1, max_value=max(1, client.settings.max_leverage), value=1, step=1,
+                                   help="Capped by ETORO_MAX_LEVERAGE (default 1 = no leverage)")
         sl = c6.number_input("Stop-loss rate (0 = none)", min_value=0.0, value=0.0, format="%.4f")
         tp = c7.number_input("Take-profit rate (0 = none)", min_value=0.0, value=0.0, format="%.4f")
         confirm_real = True

@@ -50,7 +50,7 @@ jobs:
 
       - name: Order-safety tests (risk gate) — must pass
         working-directory: stocksight
-        run: python -m unittest test_risk_gate test_etoro_client test_markov_etoro test_position_trading_v3 -v
+        run: python -m unittest test_risk_gate test_etoro_client test_etoro_executor test_markov_etoro test_position_trading_v3 -v
 
       - name: Full unit suite (reported, not blocking yet)
         working-directory: stocksight

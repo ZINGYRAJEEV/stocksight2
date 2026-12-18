@@ -1,6 +1,6 @@
 ---
 name: execution-safety-reviewer
-description: Execution and order-safety engineer for StockSight live/paper order paths (ICICI Breeze, eToro, BitGet, Alpaca stub, paper ledgers). Reviews any change that can send, size, retry or cancel an order: risk_gate coverage, kill switch, quantity/value limits, stop-loss leg handling, idempotency and duplicate orders, retries, square-off, mode guards (dry_run/paper/live), and secrets in workflows. Use proactively on every diff touching breeze_data.py, etoro_client.py, etoro_trading_page.py, risk_gate.py, central_brain/, intrabot/, intraday_autopilot*, intraday_page order panels, or .github/workflows.
+description: Execution and order-safety engineer for StockSight live/paper order paths (ICICI Breeze, eToro, BitGet, Alpaca stub, paper ledgers). Reviews any change that can send, size, retry or cancel an order: risk_gate coverage, kill switch, quantity/value limits, stop-loss leg handling, idempotency and duplicate orders, retries, square-off, mode guards (dry_run/paper/live), and secrets in workflows. Use proactively on every diff touching breeze_data.py, etoro_client.py, etoro_executor.py, etoro_trading_page.py, risk_gate.py, central_brain/, intrabot/, intraday_autopilot*, intraday_page order panels, or .github/workflows.
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -20,7 +20,7 @@ Every live order goes through `stocksight/breeze_data.py::_place_order`, which c
 1. **Coverage** — `grep -rn "place_order\|place_buy_order\|place_sell_order\|place_stoploss_sell\|bitget_place" stocksight`:
    every broker call reaches the gate; no new direct `client.place_order` outside `_send_order`.
    BitGet (`central_brain/exchange.py`) does **not** go through `risk_gate` yet — flag any change there.
-   eToro (`etoro_client.py`) opens go through `risk_gate.check_order` as one ₹ lot (USD exposure × usd_inr) plus the `ETORO_MAX_ORDER_USD` cap; closes are never blocked. Demo is the default; real needs `ETORO_ENV=real`. Network retries must reuse the same `x-request-id` (eToro idempotency key).
+   eToro (`etoro_client.py`) opens go through `risk_gate.check_order` as one ₹ lot (USD exposure × usd_inr) plus the `ETORO_MAX_ORDER_USD` cap; closes are never blocked. Demo is the default; real needs `ETORO_ENV=real`. Network retries must reuse the same `x-request-id` (eToro idempotency key). Automated strategies must use `etoro_executor.rebalance` (strategy exposure cap, one run per signal date, target-vs-actual reconciliation, fill + settlement confirmation, auto-trip of the risk_gate kill switch on CFD settlement / unexplained mismatch / stale data / 2 failed runs); flag any automated path that calls `open_position` directly. Client defaults: `max_leverage` 1, `max_account_pct` 0.25, `max_order_usd` 100.
 2. **Mode guards** — live requires explicit mode + confirmation (`AUTOPILOT_LIVE_CONFIRM=YES`, `live_confirm`, kill switch off).
    CI workflows must never run with live mode or broker secrets unless the workflow is clearly manual-only.
 3. **Sizing** — no hard-coded capital, no `max(1, …)` that forces a trade when sizing says 0, units (shares vs. notional, INR vs. USD).

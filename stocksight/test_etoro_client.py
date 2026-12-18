@@ -27,13 +27,19 @@ class _Resp:
 class FakeSession:
     """Answers eToro endpoints from canned data and records every request."""
 
-    def __init__(self, price: float = 100.0, order_status: int = 200):
+    def __init__(self, price: float = 100.0, order_status: int = 200, credit: float | None = 10_000.0):
         self.calls: list[dict] = []
         self.price = price
         self.order_status = order_status
+        self.credit = credit
 
     def request(self, method, url, headers=None, params=None, json=None, timeout=None):
         self.calls.append({"method": method, "url": url, "headers": headers, "params": params, "json": json})
+        if "/history/candles/" in url:
+            return _Resp(200, {"interval": "OneDay", "candles": [{"instrumentId": 1001, "candles": [
+                {"instrumentID": 1001, "fromDate": "2026-12-18T00:00:00Z", "open": 2, "high": 3, "low": 1, "close": 2.5, "volume": 9},
+                {"instrumentID": 1001, "fromDate": "2026-12-13T00:00:00Z", "open": 1, "high": 1, "low": 1, "close": 9.9, "volume": 0},
+                {"instrumentID": 1001, "fromDate": "2026-12-17T00:00:00Z", "open": 1, "high": 2, "low": 1, "close": 1.5, "volume": 8}]}]})
         if "/market-data/instruments/rates" in url:
             return _Resp(200, {"rates": [{"instrumentID": 1001, "bid": self.price - 0.1, "ask": self.price,
                                           "lastExecution": self.price}]})
@@ -46,16 +52,21 @@ class FakeSession:
         if "market-close-orders" in url:
             return _Resp(200, {"orderForClose": {"orderID": 777, "positionID": 42}, "token": "t"})
         if "/portfolio" in url:
-            return _Resp(200, {"clientPortfolio": {"positions": [{"positionID": 42, "instrumentID": 1001}]}})
+            port = {"positions": [{"positionID": 42, "instrumentID": 1001, "amount": 50.0}]}
+            if self.credit is not None:
+                port["credit"] = self.credit
+            return _Resp(200, {"clientPortfolio": port})
         return _Resp(404, {"title": "not found"})
 
     def posts(self):
         return [c for c in self.calls if c["method"] == "POST"]
 
 
-def _client(env: str = "demo", cap: float = 500.0, **kw) -> tuple[EtoroClient, FakeSession]:
+def _client(env: str = "demo", cap: float = 500.0, max_leverage: int = 3, account_pct: float = 1.0,
+            **kw) -> tuple[EtoroClient, FakeSession]:
     session = FakeSession(**kw)
-    settings = EtoroSettings(api_key="k", user_key="u", env=env, max_order_usd=cap, usd_inr=85.0)
+    settings = EtoroSettings(api_key="k", user_key="u", env=env, max_order_usd=cap, usd_inr=85.0,
+                             max_leverage=max_leverage, max_account_pct=account_pct)
     return EtoroClient(settings, session=session), session
 
 
@@ -117,6 +128,31 @@ class TestOpen(_Case):
         self.assertIn("cap", res.message)
         self.assertEqual(s.posts(), [])
 
+    def test_leverage_above_cap_blocked_by_default(self):
+        client, s = _client(max_leverage=1)
+        res = client.open_position("AAPL", amount_usd=50, leverage=2, stop_loss=90)
+        self.assertFalse(res.ok)
+        self.assertIn("ETORO_MAX_LEVERAGE", res.message)
+        self.assertEqual(s.posts(), [])
+
+    def test_default_settings_are_conservative(self):
+        d = EtoroSettings()
+        self.assertEqual((d.max_order_usd, d.max_leverage, d.max_account_pct, d.env), (100.0, 1, 0.25, "demo"))
+
+    def test_account_share_cap(self):
+        client, s = _client(account_pct=0.25, credit=350.0)  # equity 350 + 50 invested = 400 -> cap $100
+        res = client.open_position("AAPL", amount_usd=150)
+        self.assertFalse(res.ok)
+        self.assertIn("ETORO_MAX_ACCOUNT_PCT", res.message)
+        self.assertTrue(client.open_position("AAPL", amount_usd=90).ok)
+
+    def test_unknown_account_size_blocks(self):
+        client, s = _client(credit=None)
+        res = client.open_position("AAPL", amount_usd=10)
+        self.assertFalse(res.ok)
+        self.assertIn("account size unknown", res.message)
+        self.assertEqual(s.posts(), [])
+
     def test_exactly_one_size(self):
         client, _ = _client()
         self.assertFalse(client.open_position("AAPL").ok)
@@ -164,6 +200,22 @@ class TestWaitForOrder(_Case):
         s.request = lambda *a, **k: next(answers)
         info = client.wait_for_order(555, timeout=5, poll=0)
         self.assertEqual(info["status"]["id"], 3)
+
+
+class TestCandles(_Case):
+    def test_candles_parsed_oldest_first(self):
+        client, s = _client()
+        df = client.candles("AAPL", "OneDay", 5000)
+        self.assertEqual(list(df.columns), ["Open", "High", "Low", "Close", "Volume"])
+        self.assertEqual(df["Close"].tolist(), [1.5, 2.5])  # Sunday 2026-12-13 bar dropped
+        self.assertEqual(client.candles("AAPL", "OneDay", drop_weekends=False)["Close"].tolist(), [9.9, 1.5, 2.5])
+        self.assertTrue(s.calls[-1]["url"].endswith("/instruments/1001/history/candles/desc/OneDay/1000"))
+
+    def test_bad_interval(self):
+        client, _ = _client()
+        from etoro_client import EtoroError
+        with self.assertRaises(EtoroError):
+            client.candles(1001, "Daily")
 
 
 class TestClose(_Case):

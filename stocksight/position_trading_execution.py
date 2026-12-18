@@ -9,6 +9,11 @@ from typing import Any, Callable, Optional
 
 from position_trading_strategy import PositionAllocation, calculate_share_deltas
 
+try:
+    import risk_gate
+except ImportError:  # package import
+    from . import risk_gate  # type: ignore[no-redef]
+
 
 @dataclass
 class ExecutionConfig:
@@ -40,6 +45,9 @@ def validate_execution_config(cfg: ExecutionConfig) -> tuple[bool, str]:
         return False, "Live confirmation missing"
     if cfg.kill_switch:
         return False, "Kill switch is ON"
+    killed, why = risk_gate.kill_switch_status()  # one switch for every live order path
+    if killed:
+        return False, f"Central risk-gate kill switch is ON: {why}"
     if cfg.max_retries < 1 or cfg.max_retries > 10:
         return False, "Retry count must be between 1 and 10"
     if cfg.retry_timeout_sec < 30 or cfg.retry_timeout_sec > 3600:

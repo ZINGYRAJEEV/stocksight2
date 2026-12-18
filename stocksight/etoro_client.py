@@ -7,19 +7,25 @@ Endpoints (https://public-api.etoro.com, docs at https://api-portal.etoro.com):
   portfolio GET  /api/v1/trading/info/portfolio  (demo: /api/v1/trading/info/demo/portfolio)
   search    GET  /api/v2/market-data/instruments?symbols=AAPL
   rates     GET  /api/v1/market-data/instruments/rates?instrumentIds=…
+  candles   GET  /api/v1/market-data/instruments/{id}/history/candles/{asc|desc}/{interval}/{count≤1000}
+            (daily history reaches back only ~1000 sessions; weekly to ~2010 for NSDQ100/QQQ)
 
 Settings (env first, then .streamlit/secrets.toml section [etoro]):
   ETORO_API_KEY      / api_key        public API key
   ETORO_USER_KEY     / user_key       user key — issued per environment (demo key ≠ real key)
   ETORO_ENV          / env            "demo" (default) or "real"
-  ETORO_MAX_ORDER_USD/ max_order_usd  hard cap on one order's exposure (amount × leverage), default 500
+  ETORO_MAX_ORDER_USD/ max_order_usd  hard cap on one order's exposure (amount × leverage), default 100
+  ETORO_MAX_LEVERAGE / max_leverage   highest leverage any order may use, default 1 (no leverage)
+  ETORO_MAX_ACCOUNT_PCT / max_account_pct  one order's exposure may not exceed this share of the
+                                      account (cash + invested), default 0.25; unknown account = blocked
   ETORO_USD_INR      / usd_inr        FX used to express eToro orders in ₹ for the shared
                                       daily risk-gate limits, default 85
 
 Safety rules:
   * Every opening order (buy or sellShort) is checked by risk_gate.check_order as a
     risk-increasing order (kill switch, per-order value, daily count and daily value),
-    plus the USD exposure cap above. Closes are always allowed.
+    plus the USD exposure cap, the leverage cap and the account-share cap above.
+    Closes are always allowed.
   * Leverage > 1 and short sells require a stop-loss on the correct side of the price.
   * The real account is used only when env == "real"; the default is demo.
   * A 200 from eToro means "accepted", not "filled": use wait_for_order() to confirm.
@@ -83,8 +89,10 @@ class EtoroSettings:
     api_key: str = ""
     user_key: str = ""
     env: str = "demo"
-    max_order_usd: float = 500.0
+    max_order_usd: float = 100.0
     usd_inr: float = 85.0
+    max_leverage: int = 1
+    max_account_pct: float = 0.25
 
     @classmethod
     def load(cls) -> "EtoroSettings":
@@ -93,8 +101,10 @@ class EtoroSettings:
             api_key=_setting("api_key", "") or "",
             user_key=_setting("user_key", "") or "",
             env="real" if env == "real" else "demo",
-            max_order_usd=_float("max_order_usd", 500.0),
+            max_order_usd=_float("max_order_usd", 100.0),
             usd_inr=_float("usd_inr", 85.0),
+            max_leverage=max(1, int(_float("max_leverage", 1))),
+            max_account_pct=min(1.0, max(0.0, _float("max_account_pct", 0.25))),
         )
 
     @property
@@ -191,6 +201,41 @@ class EtoroClient:
                         "last": float(r.get("lastExecution") or 0) or None}
         raise EtoroError(f"no rate returned for instrument {instrument_id}")
 
+    CANDLE_INTERVALS = ("OneMinute", "FiveMinutes", "TenMinutes", "FifteenMinutes", "ThirtyMinutes",
+                        "OneHour", "FourHours", "OneDay", "OneWeek")
+
+    def candles(self, symbol_or_id: Any, interval: str = "OneDay", count: int = 1000,
+                drop_weekends: bool = True) -> "Any":
+        """OHLCV history as a DataFrame (Open/High/Low/Close/Volume, date index, oldest first).
+
+        eToro returns at most 1000 candles per call and no paging, so OneDay covers ~4 years only.
+        Index CFDs such as NSDQ100 also trade at weekends and their day runs 00:00–24:00 UTC, so
+        weekend bars are dropped by default (otherwise a 250-bar SMA spans < 1 year and volatility
+        is understated). Daily closes are eToro's own prices, not the official 16:00 ET close.
+        """
+        import pandas as pd
+
+        if interval not in self.CANDLE_INTERVALS:
+            raise EtoroError(f"interval must be one of {self.CANDLE_INTERVALS}")
+        count = max(1, min(int(count), 1000))
+        iid = symbol_or_id if isinstance(symbol_or_id, int) else self.instrument_id(str(symbol_or_id))
+        data = self._request("GET", f"/api/v1/market-data/instruments/{int(iid)}/history/candles/desc/{interval}/{count}")
+        groups = data.get("candles") or []
+        rows = (groups[0].get("candles") if groups else None) or []
+        cols = ["Open", "High", "Low", "Close", "Volume"]
+        if not rows:
+            return pd.DataFrame(columns=cols)
+        df = pd.DataFrame(rows)
+        ts = pd.to_datetime(df["fromDate"], utc=True).dt.tz_localize(None)
+        if interval in ("OneDay", "OneWeek"):
+            ts = ts.dt.normalize()
+        df.index = pd.DatetimeIndex(ts, name="Date")
+        df = df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"})
+        df = df[cols].apply(pd.to_numeric, errors="coerce").sort_index()
+        if drop_weekends and interval != "OneWeek":
+            df = df[df.index.dayofweek < 5]
+        return df[~df.index.duplicated(keep="last")]
+
     # ── Account ─────────────────────────────────────────────────────────────
     def portfolio(self) -> dict[str, Any]:
         data = self._request("GET", self._p("/api/v1/trading/info/portfolio",
@@ -199,6 +244,14 @@ class EtoroClient:
 
     def positions(self) -> list[dict[str, Any]]:
         return list(self.portfolio().get("positions") or [])
+
+    def account_equity(self) -> float:
+        """Cash plus invested amount of open positions (USD). Raises EtoroError if unknown."""
+        p = self.portfolio()
+        credit = p.get("credit")
+        if credit is None:
+            raise EtoroError("account cash (credit) not returned by eToro")
+        return float(credit) + sum(float(x.get("amount") or 0.0) for x in p.get("positions") or [])
 
     def lookup_order(self, order_id: int) -> dict[str, Any]:
         return self._request("GET", self._p("/api/v2/trading/info/orders:lookup",
@@ -250,6 +303,9 @@ class EtoroClient:
         leverage = int(leverage or 1)
         if leverage < 1:
             return fail("leverage must be >= 1")
+        if leverage > self.settings.max_leverage:
+            return fail(f"leverage {leverage} above the allowed maximum {self.settings.max_leverage} "
+                        "(ETORO_MAX_LEVERAGE)")
         if (leverage > 1 or short) and not stop_loss:
             return fail("a stop-loss is required for leverage > 1 and for short positions")
 
@@ -277,6 +333,16 @@ class EtoroClient:
         if exposure > self.settings.max_order_usd:
             return fail(f"exposure ${exposure:,.2f} > eToro cap ${self.settings.max_order_usd:,.2f} "
                         "(ETORO_MAX_ORDER_USD)", instrument_id=iid, price=price, exposure_usd=exposure)
+        try:
+            equity = self.account_equity()
+        except EtoroError as exc:
+            return fail(f"account size unknown, order blocked: {exc}", instrument_id=iid, price=price,
+                        exposure_usd=exposure)
+        account_cap = equity * self.settings.max_account_pct
+        if exposure > account_cap:
+            return fail(f"exposure ${exposure:,.2f} > {self.settings.max_account_pct:.0%} of account "
+                        f"${equity:,.2f} (ETORO_MAX_ACCOUNT_PCT)", instrument_id=iid, price=price,
+                        exposure_usd=exposure)
 
         payload: dict[str, Any] = {
             "action": "open",

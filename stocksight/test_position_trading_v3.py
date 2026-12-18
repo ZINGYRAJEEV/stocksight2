@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from position_trading_v3 import V3Config, held_tiers, review_days, tier_weights, vol_tier
+from position_trading_v3 import V3Config, dual_source_decision, held_tiers, review_days, tier_weights, vol_tier
 
 
 def _series(n=600, drift=0.0008, vol=0.01, seed=1):
@@ -55,6 +55,27 @@ class TestV3(unittest.TestCase):
     def test_candidate_c_is_qld_or_cash(self):
         rec = held_tiers(_series(), V3Config(candidate="C"))
         self.assertTrue(set(rec["held"].unique()) <= {0, 2})
+
+    def test_dual_source_agree_and_disagree(self):
+        c = _series(n=700, drift=0.002)
+        ok = dual_source_decision(c, c)
+        self.assertTrue(ok["confirmed"], ok["reason"])
+        self.assertGreater(ok["etoro_tier"], 0)  # uptrend: invested
+        bent = c.copy()
+        bent.iloc[-1] = bent.iloc[-300:].mean() * 0.5  # reference crashes below trend
+        self.assertFalse(dual_source_decision(c, bent)["confirmed"])
+
+    def test_dual_source_unknowns_never_confirm(self):
+        c = _series(n=700)
+        self.assertIn("short", dual_source_decision(c.iloc[-100:], c)["reason"])
+        self.assertIn("last dates differ", dual_source_decision(c, c.iloc[:-1])["reason"])
+        self.assertFalse(dual_source_decision(c.iloc[:0], c)["confirmed"])
+
+    def test_dual_source_drops_weekend_bars(self):
+        c = _series(n=700)
+        weekend = pd.Series([1.0], index=[pd.Timestamp("2015-01-03")])  # a Saturday CFD bar
+        mixed = pd.concat([c, weekend]).sort_index()
+        self.assertTrue(dual_source_decision(mixed, c)["confirmed"])
 
     def test_parameter_hash_changes(self):
         self.assertNotEqual(V3Config().parameter_hash(), V3Config(trend_window=200).parameter_hash())
