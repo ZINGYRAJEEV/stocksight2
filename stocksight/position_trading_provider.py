@@ -17,6 +17,45 @@ import yfinance as yf
 
 COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 
+# ── Session-state helpers ──────────────────────────────────────────────────────
+
+def session_state(now_et: Optional[pd.Timestamp] = None) -> str:
+    """Return 'open', 'near_close', or 'closed' for the current ET moment.
+
+    - 'open'       : 09:30-15:30 ET on a weekday — today's Yahoo bar is a partial
+                     intraday bar and must NOT be used as a close.
+    - 'near_close' : 15:30-16:10 ET on a weekday — close estimate is acceptable for
+                     the 10-minute near-close execution protocol.
+    - 'closed'     : before 09:30, after 16:10 ET, or weekend.
+    """
+    if now_et is None:
+        now_et = pd.Timestamp.now(tz="America/New_York")
+    if now_et.dayofweek >= 5:
+        return "closed"
+    t_min = now_et.hour * 60 + now_et.minute
+    if t_min < 9 * 60 + 30 or t_min >= 16 * 60 + 10:
+        return "closed"
+    if t_min >= 15 * 60 + 30:
+        return "near_close"
+    return "open"
+
+
+def _maybe_drop_today(hist: pd.DataFrame, state: str, near_close_ok: bool = False) -> pd.DataFrame:
+    """Drop today's bar when the session is still open and near-close mode is off.
+
+    Yahoo appends a partial intraday bar for the current session while the market
+    is open.  Treating that as a close causes the wrong signal and corrupts the
+    paper account (re-running the same date is a no-op, so the real close is
+    never used).  Dropping the bar here forces the engine to use yesterday's
+    confirmed close until the session is finished.
+    """
+    if state != "open" or near_close_ok:
+        return hist
+    today = pd.Timestamp.today().normalize()
+    if not hist.empty and hist.index.max() >= today:
+        return hist[hist.index < today]
+    return hist
+
 
 def normalize_us_history(hist: pd.DataFrame) -> pd.DataFrame:
     """Daily OHLCV with a tz-naive, date-normalized, sorted, de-duplicated index."""
@@ -58,13 +97,27 @@ class YahooPositionProvider:
     def _read_cache(self, path: Path) -> Optional[pd.DataFrame]:
         return _read_cache_file(path)
 
-    def fetch(self, symbol: str, period: str = "max", force: bool = False) -> pd.DataFrame:
+    def fetch(self, symbol: str, period: str = "max", force: bool = False, near_close_ok: bool = False) -> pd.DataFrame:
+        """Fetch daily OHLCV for *symbol*.
+
+        While the US session is open the latest bar is a partial intraday bar.
+        It is silently dropped unless *near_close_ok* is True (the 15:30-16:10 ET
+        near-close execution window).  After the session closes, the cache is
+        refreshed once to capture the final close even if it is still within the
+        normal max_age_hours window.
+        """
         cache_path = self._cache_path(symbol, period)
+        today = pd.Timestamp.today().normalize()
+        state = session_state()
+
         cached = self._read_cache(cache_path) if cache_path.exists() else None
         if cached is not None and not force:
             age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
-            if age_hours <= self.max_age_hours:
-                return cached
+            # After close on a weekday: force one refresh if cache pre-dates today's close.
+            behind_today = cached.empty or cached.index.max() < today
+            post_close_refresh = state == "closed" and today.dayofweek < 5 and behind_today
+            if age_hours <= self.max_age_hours and not post_close_refresh:
+                return _maybe_drop_today(cached, state, near_close_ok)
         try:
             hist = normalize_us_history(yf.Ticker(symbol).history(period=period, auto_adjust=False))
             if hist.empty:
@@ -72,10 +125,10 @@ class YahooPositionProvider:
         except Exception as exc:
             if cached is not None:
                 self.last_warnings.append(f"{symbol}: refresh failed ({exc}); using stale cache")
-                return cached
+                return _maybe_drop_today(cached, state, near_close_ok)
             raise RuntimeError(f"Yahoo history failed for {symbol}: {exc}") from exc
         hist.to_csv(cache_path)
-        return hist
+        return _maybe_drop_today(hist, state, near_close_ok)
 
 
 def _session_dates_from_ms(millis: pd.Series) -> pd.Series:

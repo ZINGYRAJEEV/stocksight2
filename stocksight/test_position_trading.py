@@ -30,8 +30,10 @@ from position_trading_paper import (
 from position_trading_provider import (
     PolygonPositionProvider,
     YahooPositionProvider,
+    _maybe_drop_today,
     load_ohlcv_csv,
     normalize_us_history,
+    session_state,
 )
 from position_trading_screener import run_position_command
 from position_trading_strategy import (
@@ -396,6 +398,111 @@ class TestPolygonAndCsv(unittest.TestCase):
             provider = YahooPositionProvider(Path(tmp))
             self.assertNotEqual(provider._cache_path("TQQQ", "5d"), provider._cache_path("TQQQ", "max"))
             self.assertEqual(provider._cache_path("^NDX", "max").name, "INDEX_NDX.csv")
+
+
+class TestSessionState(unittest.TestCase):
+    def _ts(self, hh_mm: str, weekday: int = 1) -> pd.Timestamp:
+        """Build an ET timestamp for a given HH:MM on a given weekday (0=Mon)."""
+        h, m = map(int, hh_mm.split(":"))
+        base = pd.Timestamp("2026-12-07", tz="America/New_York")  # Monday
+        return base + pd.Timedelta(days=weekday) + pd.Timedelta(hours=h, minutes=m)
+
+    def test_pre_market_is_closed(self):
+        self.assertEqual(session_state(self._ts("09:00")), "closed")
+
+    def test_open_session(self):
+        self.assertEqual(session_state(self._ts("12:00")), "open")
+
+    def test_near_close_window(self):
+        self.assertEqual(session_state(self._ts("15:45")), "near_close")
+
+    def test_post_market_is_closed(self):
+        self.assertEqual(session_state(self._ts("17:00")), "closed")
+
+    def test_exactly_at_open_boundary(self):
+        self.assertEqual(session_state(self._ts("09:30")), "open")
+
+    def test_exactly_at_near_close_boundary(self):
+        self.assertEqual(session_state(self._ts("15:30")), "near_close")
+
+    def test_exactly_at_post_close_boundary(self):
+        self.assertEqual(session_state(self._ts("16:10")), "closed")
+
+    def test_saturday_is_closed(self):
+        self.assertEqual(session_state(self._ts("12:00", weekday=5)), "closed")
+
+    def test_sunday_is_closed(self):
+        self.assertEqual(session_state(self._ts("12:00", weekday=6)), "closed")
+
+    def _hist(self, *dates) -> pd.DataFrame:
+        idx = pd.DatetimeIndex([pd.Timestamp(d) for d in dates])
+        df = pd.DataFrame({"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": 1.0, "Volume": 1}, index=idx)
+        return df
+
+    def test_drop_today_when_session_open(self):
+        today = pd.Timestamp.today().normalize()
+        hist = self._hist("2026-12-15", str(today.date()))
+        result = _maybe_drop_today(hist, "open")
+        self.assertNotIn(today, result.index)
+        self.assertEqual(len(result), 1)
+
+    def test_keep_today_when_near_close(self):
+        today = pd.Timestamp.today().normalize()
+        hist = self._hist("2026-12-15", str(today.date()))
+        result = _maybe_drop_today(hist, "near_close")
+        self.assertIn(today, result.index)
+
+    def test_keep_today_when_session_closed(self):
+        today = pd.Timestamp.today().normalize()
+        hist = self._hist("2026-12-15", str(today.date()))
+        result = _maybe_drop_today(hist, "closed")
+        self.assertIn(today, result.index)
+
+    def test_near_close_ok_flag_keeps_today_even_in_open_session(self):
+        today = pd.Timestamp.today().normalize()
+        hist = self._hist("2026-12-15", str(today.date()))
+        result = _maybe_drop_today(hist, "open", near_close_ok=True)
+        self.assertIn(today, result.index)
+
+    def test_fetch_drops_today_during_open_session(self):
+        today = pd.Timestamp.today().normalize()
+        yesterday = today - pd.Timedelta(days=1)
+
+        def fake_history(*_, **__):
+            df = self._hist(str(yesterday.date()), str(today.date()))
+            df.columns.name = None
+            return df
+
+        with TemporaryDirectory() as tmp:
+            provider = YahooPositionProvider(Path(tmp))
+            with patch("yfinance.Ticker") as mock_ticker:
+                mock_ticker.return_value.history.side_effect = fake_history
+                with patch("position_trading_provider.session_state", return_value="open"):
+                    result = provider.fetch("TQQQ")
+            self.assertNotIn(today, result.index)
+            self.assertIn(yesterday, result.index)
+
+    @unittest.skipIf(pd.Timestamp.today().dayofweek >= 5, "post-close refresh applies on weekdays only")
+    def test_fetch_post_close_refresh_when_cache_behind_today(self):
+        """After the session closes on a weekday, a stale cache missing today forces a refresh."""
+        today = pd.Timestamp.today().normalize()
+        yesterday = today - pd.Timedelta(days=1)
+
+        def fake_history(*_, **__):
+            return self._hist(str(yesterday.date()), str(today.date()))
+
+        with TemporaryDirectory() as tmp:
+            provider = YahooPositionProvider(Path(tmp), max_age_hours=12.0)
+            # Seed cache with only yesterday — simulates a mid-session fetch that dropped today
+            self._hist(str(yesterday.date())).to_csv(provider._cache_path("TQQQ"))
+
+            with patch("yfinance.Ticker") as mock_ticker, \
+                 patch("position_trading_provider.session_state", return_value="closed"):
+                mock_ticker.return_value.history.side_effect = fake_history
+                result = provider.fetch("TQQQ")
+
+        # closed-state: today's final bar must now be present
+        self.assertIn(today, result.index)
 
 
 class TestResearchAnalytics(unittest.TestCase):
