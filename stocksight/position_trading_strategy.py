@@ -55,12 +55,17 @@ class PositionTradingConfig:
     drawdown_multiplier_1: float = 0.75
     drawdown_level_2: float = 0.15
     drawdown_multiplier_2: float = 0.50
-    # ROC acceleration/deceleration overlay (disabled by default)
-    # When enabled: if ROC is positive but falling for `roc_accel_window` days,
-    # multiply TQQQ by `roc_accel_trim` before the trend breaks (take profits early).
+    # ROC acceleration/deceleration overlay (disabled by default).
+    # Fires only when ALL three conditions hold simultaneously:
+    #   ROC > roc_accel_min_roc        (momentum is meaningfully positive, not near zero)
+    #   ROC_CHANGE < -roc_accel_min_change  (deceleration is large enough to be a signal)
+    #   tqqq > 0                       (long exposure exists to trim)
+    # Then multiplies TQQQ by roc_accel_trim (< 1) to take profits early.
     use_roc_accel: bool = False
-    roc_accel_window: int = 3
-    roc_accel_trim: float = 0.6
+    roc_accel_window: int = 10          # days over which ROC change is measured (longer = less noise)
+    roc_accel_trim: float = 0.6         # TQQQ multiplier when EXHAUSTION_WARNING fires
+    roc_accel_min_roc: float = 5.0      # minimum ROC level (pp) — ignore near-zero momentum
+    roc_accel_min_change: float = 1.0   # minimum |ROC_CHANGE| (pp) — ignore small wobbles
 
     def parameter_hash(self) -> str:
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -269,16 +274,20 @@ def apply_overlays(
     elif not _finite(roc_pct) or not _finite(roc_change):
         overlays.append({"name": "roc_accel", "status": "unavailable",
                          "detail": "ROC or ROC_CHANGE missing; accel overlay skipped"})
-    elif float(roc_pct) <= 0:
+    elif float(roc_pct) <= cfg.roc_accel_min_roc:
         overlays.append({"name": "roc_accel", "status": "not_triggered",
-                         "detail": f"ROC={float(roc_pct):.2f}% (not in bull territory; state machine handles this)"})
-    elif float(roc_change) < 0 and tqqq > 0:
+                         "detail": (
+                             f"ROC={float(roc_pct):.2f}% below min_roc threshold "
+                             f"{cfg.roc_accel_min_roc:.1f}% — signal requires meaningful momentum"
+                         )})
+    elif float(roc_change) < -cfg.roc_accel_min_change and tqqq > 0:
         if cfg.roc_accel_trim < 1.0:
             tqqq *= cfg.roc_accel_trim
             overlays.append({"name": "roc_accel", "status": "applied",
                              "detail": (
                                  f"EXHAUSTION_WARNING: ROC={float(roc_pct):.2f}% positive but "
                                  f"decelerating {float(roc_change):+.2f}pp/{cfg.roc_accel_window}d "
+                                 f"(threshold >{cfg.roc_accel_min_change:.1f}pp) "
                                  f"— TQQQ trimmed x{cfg.roc_accel_trim}"
                              )})
         else:
@@ -290,8 +299,9 @@ def apply_overlays(
     else:
         overlays.append({"name": "roc_accel", "status": "not_triggered",
                          "detail": (
-                             f"CONFIRM_MOMENTUM: ROC={float(roc_pct):.2f}% and "
-                             f"accelerating {float(roc_change):+.2f}pp/{cfg.roc_accel_window}d"
+                             f"CONFIRM_MOMENTUM: ROC={float(roc_pct):.2f}% / "
+                             f"change={float(roc_change):+.2f}pp/{cfg.roc_accel_window}d "
+                             f"(threshold {cfg.roc_accel_min_change:.1f}pp not exceeded)"
                          )})
 
     return _bounded(tqqq), _bounded(sqqq), overlays

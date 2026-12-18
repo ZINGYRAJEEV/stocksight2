@@ -166,13 +166,24 @@ class TestOverlays(unittest.TestCase):
 class TestRocAccelOverlay(unittest.TestCase):
     """ROC acceleration / deceleration overlay (dV/dt logic from the framework image)."""
 
-    _ACCEL_CFG = PositionTradingConfig(use_roc_accel=True, roc_accel_window=3, roc_accel_trim=0.6)
+    # Explicit config: window=3 so warm-up is short in tests; min_roc=5.0, min_change=1.0 are defaults.
+    _ACCEL_CFG = PositionTradingConfig(
+        use_roc_accel=True, roc_accel_window=3, roc_accel_trim=0.6,
+        roc_accel_min_roc=5.0, roc_accel_min_change=1.0,
+    )
 
     def _status(self, alloc, name):
         return next(o["status"] for o in alloc.overlays if o["name"] == name)
 
     def _detail(self, alloc, name):
         return next(o["detail"] for o in alloc.overlays if o["name"] == name)
+
+    def _a(self, roc_pct, roc_change, **kw):
+        """Helper: bull state (above 200d SMA, strong trend, low ATR) with given roc/roc_change."""
+        return allocate_from_indicators(
+            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, roc_pct, 0.015,
+            self._ACCEL_CFG, roc_change=roc_change, **kw,
+        )
 
     def test_disabled_by_default(self):
         a = _alloc()
@@ -183,34 +194,47 @@ class TestRocAccelOverlay(unittest.TestCase):
         from position_trading_strategy import compute_indicators
         closes = [100.0 + 0.3 * i for i in range(260)]
         ndx = pd.DataFrame({"Close": closes, "High": [c + 1 for c in closes], "Low": [c - 1 for c in closes]})
+        # Default config: roc_period=20, roc_accel_window=10.
+        # ROC valid from index 20; ROC.diff(10) valid from index 30 (needs ROC[k] and ROC[k-10]).
         ind = compute_indicators(ndx)
         self.assertIn("ROC_CHANGE", ind.columns)
-        # First roc_accel_window + roc_period rows should be NaN (warm-up)
-        self.assertTrue(ind["ROC_CHANGE"].iloc[:23].isna().all())
+        self.assertTrue(ind["ROC_CHANGE"].iloc[:30].isna().all())
+        self.assertFalse(pd.isna(ind["ROC_CHANGE"].iloc[30]))
 
     def test_deceleration_trims_tqqq(self):
-        """EXHAUSTION_WARNING: ROC positive but falling → TQQQ × trim factor."""
-        a = allocate_from_indicators(
-            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
-            self._ACCEL_CFG, roc_change=-1.5,
-        )
+        """EXHAUSTION_WARNING fires when ROC > min_roc AND |ROC_CHANGE| > min_change."""
+        # ROC=8% (above 5% floor), ROC_CHANGE=-1.5pp (exceeds 1pp magnitude floor)
+        a = self._a(roc_pct=8.0, roc_change=-1.5)
         self.assertEqual(self._status(a, "roc_accel"), "applied")
-        self.assertAlmostEqual(a.tqqq_target, 1.0 * 0.6)  # strong_bull_target × trim
+        self.assertAlmostEqual(a.tqqq_target, 1.0 * 0.6)
         self.assertIn("EXHAUSTION_WARNING", self._detail(a, "roc_accel"))
 
+    def test_magnitude_floor_suppresses_small_deceleration(self):
+        """ROC_CHANGE=-0.5pp (below 1pp threshold) → not_triggered, no trim."""
+        a = self._a(roc_pct=8.0, roc_change=-0.5)
+        self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
+        self.assertAlmostEqual(a.tqqq_target, 1.0)
+
+    def test_min_roc_suppresses_near_zero_momentum(self):
+        """ROC=3% (below 5% min_roc) → not_triggered even with large deceleration."""
+        a = self._a(roc_pct=3.0, roc_change=-5.0)
+        self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
+        self.assertIn("min_roc", self._detail(a, "roc_accel"))
+
+    def test_exactly_at_min_roc_boundary_is_not_triggered(self):
+        """ROC=5.0 is at the threshold (<=), so no trim."""
+        a = self._a(roc_pct=5.0, roc_change=-2.0)
+        self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
+
     def test_acceleration_does_not_trim(self):
-        """CONFIRM_MOMENTUM: ROC positive and rising → TQQQ unchanged."""
-        a = allocate_from_indicators(
-            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
-            self._ACCEL_CFG, roc_change=+0.8,
-        )
+        """CONFIRM_MOMENTUM: ROC above floor, change is positive → no trim."""
+        a = self._a(roc_pct=8.0, roc_change=+0.8)
         self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
         self.assertAlmostEqual(a.tqqq_target, 1.0)
         self.assertIn("CONFIRM_MOMENTUM", self._detail(a, "roc_accel"))
 
     def test_decel_only_in_bull_territory(self):
-        """State machine handles ROC ≤ 0 — the accel overlay must not double-count."""
-        # Bear state: roc < 0, below 200d SMA
+        """ROC ≤ 0 → not_triggered; state machine already handles bear states."""
         a = allocate_from_indicators(
             pd.Timestamp("2024-01-02"), 90.0, 100.0, 95.0, -3.0, 0.02,
             self._ACCEL_CFG, roc_change=-2.0,
@@ -218,18 +242,17 @@ class TestRocAccelOverlay(unittest.TestCase):
         self.assertEqual(self._status(a, "roc_accel"), "not_triggered")
 
     def test_missing_roc_change_is_unavailable(self):
+        """roc_change=None → unavailable (checked before min_roc filter)."""
         a = allocate_from_indicators(
-            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
+            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 8.0, 0.015,
             self._ACCEL_CFG, roc_change=None,
         )
         self.assertEqual(self._status(a, "roc_accel"), "unavailable")
 
     def test_decel_compounds_with_other_overlays(self):
         """Deceleration trim stacks on top of breadth and VIX reductions."""
-        a = allocate_from_indicators(
-            pd.Timestamp("2024-01-02"), 110.0, 100.0, 105.0, 5.0, 0.015,
-            self._ACCEL_CFG, breadth_pct=20.0, vix=40.0, roc_change=-1.0,
-        )
+        # ROC=8%>5%, ROC_CHANGE=-1.5pp > 1pp threshold → all three overlays + accel fire
+        a = self._a(roc_pct=8.0, roc_change=-1.5, breadth_pct=20.0, vix=40.0)
         # strong_bull=1.0, breadth×0.5=0.5, vix×0.5=0.25, roc_accel×0.6=0.15
         self.assertAlmostEqual(a.tqqq_target, 1.0 * 0.5 * 0.5 * 0.6)
 
