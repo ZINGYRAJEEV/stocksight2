@@ -1,0 +1,108 @@
+# Strategy validation & order-safety checks.
+#  - On every push / PR touching code: risk-gate tests (blocking) + full unit suite (reported, non-blocking).
+#  - Weekly (Sunday) and on demand: NDX position-trading robustness report on fresh data.
+# Never uses broker secrets and never places orders.
+
+name: Strategy validation
+
+on:
+  push:
+    paths:
+      - "stocksight/**"
+      - "scripts/**"
+      - ".claude/**"
+      - ".github/**"
+  pull_request:
+    paths:
+      - "stocksight/**"
+      - "scripts/**"
+      - ".claude/**"
+      - ".github/**"
+  schedule:
+    # 02:00 UTC Sunday ≈ 07:30 IST — weekly robustness report
+    - cron: "0 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      overrides:
+        description: "Optional PositionTradingConfig overrides, space-separated (e.g. vix_threshold=30 weak_bull_target=0.4)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt python-dotenv
+
+      - name: Copilot mirrors of .claude experts are up to date
+        run: python scripts/sync_ai_experts.py --check
+
+      - name: Order-safety tests (risk gate) — must pass
+        working-directory: stocksight
+        run: python -m unittest test_risk_gate -v
+
+      - name: Full unit suite (reported, not blocking yet)
+        working-directory: stocksight
+        continue-on-error: true
+        run: python -m unittest discover -p "test_*.py"
+
+  robustness:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt python-dotenv
+
+      - name: Robustness report (±3x proxy, full history)
+        shell: bash
+        env:
+          OVERRIDES: ${{ github.event.inputs.overrides }}
+        run: |
+          mkdir -p output/validation
+          args=()
+          for o in $OVERRIDES; do args+=(--override "$o"); done
+          python .claude/skills/validate-strategy/scripts/position_robustness.py --refresh "${args[@]}" \
+            --json output/validation/proxy.json | tee output/validation/proxy.md
+
+      - name: Robustness report (real TQQQ/SQQQ)
+        if: always()
+        shell: bash
+        env:
+          OVERRIDES: ${{ github.event.inputs.overrides }}
+        run: |
+          args=()
+          for o in $OVERRIDES; do args+=(--override "$o"); done
+          python .claude/skills/validate-strategy/scripts/position_robustness.py --real-etfs \
+            --checks baseline,costs,delay,subperiods "${args[@]}" \
+            --json output/validation/real.json | tee output/validation/real.md
+
+      - name: Job summary
+        if: always()
+        run: |
+          for f in output/validation/proxy.md output/validation/real.md; do
+            [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY" && echo >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strategy-validation-${{ github.run_id }}
+          path: output/validation/
+          retention-days: 90
