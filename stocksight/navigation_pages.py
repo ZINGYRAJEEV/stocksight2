@@ -174,6 +174,15 @@ def page_position_trading() -> None:
     render_position_trading_page()
 
 
+def page_etoro_trading() -> None:
+    try:
+        from .etoro_trading_page import render_etoro_trading_page
+    except ImportError:
+        from etoro_trading_page import render_etoro_trading_page
+
+    render_etoro_trading_page()
+
+
 def page_intrabot() -> None:
     from stocksight_page_loader import exec_stocksight_page
 

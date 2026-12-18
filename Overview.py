@@ -32,6 +32,7 @@ def _import_navigation_pages():
         "page_extreme_oversold",
         "page_algo_strategy_hub",
         "page_position_trading",
+        "page_etoro_trading",
         "page_paper_trading",
         "page_intraday_autopilot",
         "page_intrabot",
@@ -127,6 +128,7 @@ try:
     page_extreme_oversold = _nav["page_extreme_oversold"]
     page_algo_strategy_hub = _nav["page_algo_strategy_hub"]
     page_position_trading = _nav["page_position_trading"]
+    page_etoro_trading = _nav["page_etoro_trading"]
     page_paper_trading = _nav["page_paper_trading"]
     page_intraday_autopilot = _nav["page_intraday_autopilot"]
     page_intrabot = _nav["page_intrabot"]
@@ -290,6 +292,7 @@ NAV_PAGES = {
     "🤖 Algo Strategy": [
         st.Page(page_algo_strategy_hub, title="Algo Strategy Hub", icon="🤖"),
         st.Page(page_position_trading, title="NDX Position Trading", icon="🧭"),
+        st.Page(page_etoro_trading, title="eToro Trading", icon="🌍"),
         st.Page(page_central_brain, title="Central Brain (TV → AI → Exchange)", icon="🧠"),
         st.Page(page_markov_regime, title="Markov Regime Screener", icon="🎲"),
         st.Page(page_intrabot, title="IntraBot Automation", icon="⚡"),
