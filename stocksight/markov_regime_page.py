@@ -211,11 +211,31 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
         # ── Open positions + exit alerts ──────────────────────────────────────
         st.markdown("#### 📋 My open positions & exit alerts")
         pos_cache_key = f"{key}_open_positions"
-        refresh_pos = st.button("🔄 Refresh positions", key=f"{key}_refresh_pos")
-        if refresh_pos or pos_cache_key not in st.session_state:
-            with st.spinner("Fetching open positions from eToro…"):
+        col_src, col_refresh = st.columns([3, 1])
+        with col_src:
+            use_etoro_data = st.radio(
+                "Price data for Markov regime",
+                ("Yahoo Finance", "eToro candles"),
+                horizontal=True,
+                key=f"{key}_pos_datasrc",
+                help=(
+                    "Yahoo Finance: standard adjusted daily closes (up to 10 years).\n"
+                    "eToro candles: eToro's own prices (~4 years, same source as your fills — "
+                    "useful to verify the regime signal is consistent with what eToro showed at entry)."
+                ),
+            ) == "eToro candles"
+        with col_refresh:
+            st.write("")   # vertical align
+            refresh_pos = st.button("🔄 Refresh", key=f"{key}_refresh_pos")
+        src_key = f"{key}_pos_src_flag"
+        src_changed = st.session_state.get(src_key) != use_etoro_data
+        st.session_state[src_key] = use_etoro_data
+
+        if refresh_pos or pos_cache_key not in st.session_state or src_changed:
+            src_label = "eToro candles" if use_etoro_data else "Yahoo Finance"
+            with st.spinner(f"Fetching open positions (prices: {src_label})…"):
                 try:
-                    open_pos = fetch_open_positions(client)
+                    open_pos = fetch_open_positions(client, use_etoro_data=use_etoro_data)
                     st.session_state[pos_cache_key] = open_pos
                 except Exception as exc:
                     st.warning(f"Could not fetch positions: {exc}")

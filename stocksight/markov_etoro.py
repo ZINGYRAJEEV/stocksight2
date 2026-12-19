@@ -133,6 +133,22 @@ _EXIT_TARGET_PCT = 3.0
 _EXIT_HOLD_DAYS_MAX = 15
 
 
+def fetch_etoro_closes(client: Any, symbol: str) -> "Optional[Any]":
+    """
+    Fetch up to 1000 daily candles from eToro for ``symbol`` and return
+    a DataFrame with Open/High/Low/Close/Volume columns (oldest first).
+    Returns None on any error so callers can fall back to Yahoo Finance.
+    eToro supports at most ~4 years of daily data at this resolution.
+    """
+    try:
+        df = client.candles(symbol, interval="OneDay", count=1000)
+        if df is None or df.empty or "Close" not in df.columns:
+            return None
+        return df
+    except Exception:
+        return None
+
+
 def _position_exit_status(
     entry: float, current: float, stop: float, markov_state: str
 ) -> str:
@@ -152,11 +168,12 @@ def fetch_open_positions(
     client: Any,
     *,
     markov_flt: Optional[MarkovRegimeFilters] = None,
+    use_etoro_data: bool = False,
 ) -> list[EtoroOpenPosition]:
     """
     Fetch all open LONG positions from eToro and annotate each with:
     - Current price (from eToro rates)
-    - Markov regime state (from yfinance history)
+    - Markov regime state (from eToro candles when use_etoro_data=True, else yfinance)
     - Exit plan checklist and exit status
 
     Skips SHORT positions (not relevant for the Bull signal workflow).
@@ -190,10 +207,14 @@ def fetch_open_positions(
 
         pnl_pct = ((current / entry - 1.0) * 100.0) if entry > 0 and current > 0 else 0.0
 
-        # Markov state from yfinance
+        # Markov state — use eToro candles or fall back to yfinance
         markov_state = "Unknown"
         try:
-            r = analyze_ticker_markov(symbol, flt)
+            hist_df = fetch_etoro_closes(client, symbol) if use_etoro_data else None
+            if use_etoro_data and hist_df is None:
+                # eToro fetch failed; silently fall back to Yahoo Finance
+                hist_df = None
+            r = analyze_ticker_markov(symbol, flt, hist_df=hist_df)
             if r:
                 markov_state = r.current_state
         except Exception:

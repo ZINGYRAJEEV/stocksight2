@@ -500,12 +500,22 @@ def analyze_ticker_markov(
     raw_ticker: str,
     flt: MarkovRegimeFilters,
     *,
+    hist_df: Optional[pd.DataFrame] = None,
     include_walk_forward: bool = False,
 ) -> Optional[MarkovRegimeResult]:
+    """Analyse a ticker with the Markov model.
+
+    Pass ``hist_df`` (a DataFrame with at least a 'Close' column, date index,
+    oldest-first) to bypass the yfinance fetch — e.g. when using eToro candles.
+    When omitted the function fetches from Yahoo Finance as before.
+    """
     raw = (raw_ticker or "").strip()
     if not raw:
         return None
-    hist = fetch_price_history(raw, "1d")
+    if hist_df is not None:
+        hist = hist_df
+    else:
+        hist = fetch_price_history(raw, "1d")
     if hist is None or hist.empty or "Close" not in hist.columns:
         return None
     return _analyze_from_closes(
