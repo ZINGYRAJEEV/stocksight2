@@ -11,13 +11,14 @@ not list NSE/BSE shares.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 try:
-    from .markov_regime import MarkovRegimeResult
+    from .markov_regime import MarkovRegimeFilters, MarkovRegimeResult, _exit_plan, analyze_ticker_markov
 except ImportError:
-    from markov_regime import MarkovRegimeResult
+    from markov_regime import MarkovRegimeFilters, MarkovRegimeResult, _exit_plan, analyze_ticker_markov  # type: ignore
 
 
 @dataclass
@@ -110,6 +111,111 @@ def place_plans(client: Any, plans: Iterable[EtoroOrderPlan], *, dry_run: bool,
         res = client.open_position(plan.symbol, amount_usd=plan.amount_usd, stop_loss=plan.stop,
                                    take_profit=plan.take_profit, source=source, dry_run=dry_run)
         out.append((plan, res))
+    return out
+
+
+@dataclass
+class EtoroOpenPosition:
+    position_id: int
+    symbol: str
+    units: float
+    amount_usd: float
+    entry_price: float
+    stop_loss: float          # 0 if no stop was set
+    current_price: float
+    pnl_pct: float
+    markov_state: str         # Bull / Sideways / Bear / Unknown
+    exit_plan: str            # four-line checklist (from _exit_plan)
+    exit_status: str          # HOLD | TAKE_PROFIT | CUT_LOSS | REGIME_EXIT | UNKNOWN
+
+
+_EXIT_TARGET_PCT = 3.0
+_EXIT_HOLD_DAYS_MAX = 15
+
+
+def _position_exit_status(
+    entry: float, current: float, stop: float, markov_state: str
+) -> str:
+    if entry <= 0 or current <= 0:
+        return "UNKNOWN"
+    pnl_pct = (current / entry - 1.0) * 100.0
+    if pnl_pct >= _EXIT_TARGET_PCT:
+        return "TAKE_PROFIT"
+    if stop > 0 and current <= stop:
+        return "CUT_LOSS"
+    if markov_state == "Bear":
+        return "REGIME_EXIT"
+    return "HOLD"
+
+
+def fetch_open_positions(
+    client: Any,
+    *,
+    markov_flt: Optional[MarkovRegimeFilters] = None,
+) -> list[EtoroOpenPosition]:
+    """
+    Fetch all open LONG positions from eToro and annotate each with:
+    - Current price (from eToro rates)
+    - Markov regime state (from yfinance history)
+    - Exit plan checklist and exit status
+
+    Skips SHORT positions (not relevant for the Bull signal workflow).
+    Returns an empty list when eToro is not configured or returns no data.
+    """
+    flt = markov_flt or MarkovRegimeFilters(min_signal=0.0, signal_side="any")
+    try:
+        raw_positions = client.positions()
+    except Exception:
+        return []
+
+    out: list[EtoroOpenPosition] = []
+    for pos in raw_positions:
+        if not pos.get("isBuy", True):
+            continue   # skip shorts
+        iid = int(pos.get("instrumentID", 0))
+        if not iid:
+            continue
+        symbol = client.symbol_for_id(iid)
+        entry = float(pos.get("openRate") or 0.0)
+        stop = float(pos.get("stopLossRate") or 0.0)
+        units = float(pos.get("units") or 0.0)
+        amount = float(pos.get("amount") or 0.0)
+
+        # Current price from eToro rates
+        try:
+            rate_data = client.rate(iid)
+            current = float(rate_data.get("last") or rate_data.get("ask") or 0.0)
+        except Exception:
+            current = 0.0
+
+        pnl_pct = ((current / entry - 1.0) * 100.0) if entry > 0 and current > 0 else 0.0
+
+        # Markov state from yfinance
+        markov_state = "Unknown"
+        try:
+            r = analyze_ticker_markov(symbol, flt)
+            if r:
+                markov_state = r.current_state
+        except Exception:
+            pass
+
+        # Exit plan uses entry price (not today's last price)
+        ep = _exit_plan(entry, stop if stop > 0 else entry * 0.97, markov_state)
+        status = _position_exit_status(entry, current, stop, markov_state)
+
+        out.append(EtoroOpenPosition(
+            position_id=int(pos.get("positionID", 0)),
+            symbol=symbol,
+            units=units,
+            amount_usd=amount,
+            entry_price=entry,
+            stop_loss=stop,
+            current_price=current,
+            pnl_pct=round(pnl_pct, 2),
+            markov_state=markov_state,
+            exit_plan=ep,
+            exit_status=status,
+        ))
     return out
 
 

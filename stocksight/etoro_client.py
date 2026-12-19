@@ -135,6 +135,7 @@ class EtoroClient:
         self.settings = settings or EtoroSettings.load()
         self.session = session or requests.Session()
         self._instrument_cache: dict[str, int] = {}
+        self._id_cache: dict[int, str] = {}   # reverse: instrumentID → symbol
 
     # ── HTTP ────────────────────────────────────────────────────────────────
     def _request(self, method: str, path: str, *, params: Optional[dict] = None,
@@ -190,7 +191,29 @@ class EtoroClient:
             raise EtoroError(f"eToro has no instrument for symbol {sym}")
         iid = int(exact[0]["instrumentId"])
         self._instrument_cache[sym] = iid
+        self._id_cache[iid] = sym
         return iid
+
+    def symbol_for_id(self, instrument_id: int) -> str:
+        """Return the ticker symbol for a known instrument ID.
+        Falls back to the numeric ID as a string when the symbol cannot be resolved.
+        """
+        iid = int(instrument_id)
+        if iid in self._id_cache:
+            return self._id_cache[iid]
+        try:
+            data = self._request("GET", "/api/v2/market-data/instruments",
+                                 params={"instrumentIds": str(iid)})
+            results = data.get("results") or []
+            if results:
+                sym = str(results[0].get("symbol", "")).upper()
+                if sym:
+                    self._instrument_cache[sym] = iid
+                    self._id_cache[iid] = sym
+                    return sym
+        except EtoroError:
+            pass
+        return str(iid)
 
     def rate(self, instrument_id: int) -> dict[str, float]:
         data = self._request("GET", "/api/v1/market-data/instruments/rates",

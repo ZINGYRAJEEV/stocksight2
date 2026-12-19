@@ -186,10 +186,10 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
 
     try:
         from etoro_client import EtoroClient, EtoroError, describe_status
-        from markov_etoro import build_order_plans, held_symbols, place_plans
+        from markov_etoro import build_order_plans, fetch_open_positions, held_symbols, place_plans
     except ImportError:
         from .etoro_client import EtoroClient, EtoroError, describe_status  # type: ignore[no-redef]
-        from .markov_etoro import build_order_plans, held_symbols, place_plans  # type: ignore[no-redef]
+        from .markov_etoro import build_order_plans, fetch_open_positions, held_symbols, place_plans  # type: ignore[no-redef]
 
     with st.expander("🌍 Trade these signals on eToro", expanded=False):
         if str(market).upper() != "US":
@@ -207,6 +207,70 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
             "· every order passes the StockSight risk gate. Long only; stop-loss = screener ATR stop."
         )
         st.caption("This Markov rule set has not passed /validate-strategy yet — treat live orders as experiments and keep sizes small.")
+
+        # ── Open positions + exit alerts ──────────────────────────────────────
+        st.markdown("#### 📋 My open positions & exit alerts")
+        pos_cache_key = f"{key}_open_positions"
+        refresh_pos = st.button("🔄 Refresh positions", key=f"{key}_refresh_pos")
+        if refresh_pos or pos_cache_key not in st.session_state:
+            with st.spinner("Fetching open positions from eToro…"):
+                try:
+                    open_pos = fetch_open_positions(client)
+                    st.session_state[pos_cache_key] = open_pos
+                except Exception as exc:
+                    st.warning(f"Could not fetch positions: {exc}")
+                    open_pos = []
+        else:
+            open_pos = st.session_state.get(pos_cache_key, [])
+
+        if not open_pos:
+            st.caption("No open long positions found on eToro.")
+        else:
+            _STATUS_ICON = {
+                "TAKE_PROFIT": "🎯",
+                "CUT_LOSS":    "🛑",
+                "REGIME_EXIT": "📉",
+                "HOLD":        "⏳",
+                "UNKNOWN":     "❓",
+            }
+            pos_rows = []
+            for p in open_pos:
+                icon = _STATUS_ICON.get(p.exit_status, "❓")
+                pos_rows.append({
+                    "Status":        f"{icon} {p.exit_status.replace('_', ' ')}",
+                    "Symbol":        p.symbol,
+                    "Entry":         p.entry_price,
+                    "Current":       p.current_price,
+                    "P&L %":         p.pnl_pct,
+                    "Markov state":  p.markov_state,
+                    "Stop":          p.stop_loss if p.stop_loss > 0 else "—",
+                    "Exit plan":     p.exit_plan or "—",
+                    "Amount $":      p.amount_usd,
+                })
+            pos_df = pd.DataFrame(pos_rows)
+            st.dataframe(
+                pos_df,
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "Status":       st.column_config.TextColumn(width="medium"),
+                    "Entry":        st.column_config.NumberColumn(format="%.2f"),
+                    "Current":      st.column_config.NumberColumn(format="%.2f"),
+                    "P&L %":        st.column_config.NumberColumn(format="%+.2f%%"),
+                    "Stop":         st.column_config.TextColumn(width="small"),
+                    "Exit plan":    st.column_config.TextColumn(width="large",
+                                        help="SELL = +3% target · CUT = ATR stop · EXIT by date = time-stop · EXIT if Bear = regime flip"),
+                    "Amount $":     st.column_config.NumberColumn(format="$%.2f"),
+                },
+            )
+            action_needed = [p for p in open_pos if p.exit_status != "HOLD"]
+            if action_needed:
+                st.warning(f"⚠️ {len(action_needed)} position(s) need action: "
+                           + ", ".join(f"{p.symbol} ({p.exit_status})" for p in action_needed))
+
+        st.divider()
+        st.markdown("#### 🚀 New signals from this scan")
+
 
         c1, c2, c3, c4 = st.columns(4)
         max_amt = c1.number_input("Max $ per order", min_value=10.0, value=min(50.0, s.max_order_usd),
