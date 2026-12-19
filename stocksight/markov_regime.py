@@ -59,6 +59,8 @@ class MarkovRegimeFilters:
     risk_per_trade_pct: float = 1.0
     max_position_pct: float = 20.0
     atr_stop_multiple: float = 2.5
+    # eToro spread cost used to adjust exit-plan targets (round-trip, % of price)
+    etoro_spread_pct: float = 0.15
     # Zone of Conviction filter (opt-in)
     ma_conviction_filter: bool = False
     ma_fast: int = 50   # fast MA window
@@ -348,26 +350,31 @@ def _risk_plan(hist: pd.DataFrame, signal: float, flt: MarkovRegimeFilters) -> d
     }
 
 
-_EXIT_TARGET_PCT = 3.0    # backed by walk-forward study: best hit rate / EV tradeoff
+_EXIT_TARGET_PCT = 3.0    # desired NET profit after fees (backed by walk-forward study)
 _EXIT_HOLD_DAYS  = 15     # median winner resolves by day 10; day 15 is the time-stop
 
-def _exit_plan(price: float, stop: float, state: str) -> str:
+def _exit_plan(price: float, stop: float, state: str, spread_pct: float = 0.15) -> str:
     """
     Generate a plain-language exit checklist for a Bull signal.
 
+    ``spread_pct`` is the eToro round-trip spread cost as a percentage
+    (buy at ask, sell at bid; difference ≈ spread). The gross take-profit
+    target is raised by this amount so the NET gain equals _EXIT_TARGET_PCT.
+
     Returns an empty string for non-Bull states (no entry, no plan needed).
-    Uses a fixed +3% profit target backed by backtest (hit rate 57-58% vs 50% at +5%).
-    Time stop is 15 trading days from today.
     """
     if state != "Bull" or price <= 0:
         return ""
-    target = round(price * (1 + _EXIT_TARGET_PCT / 100), 2)
-    stop_r = round(stop, 2) if stop > 0 else round(price * 0.97, 2)
-    # 15 business days from today
-    today = pd.Timestamp.today().normalize()
+    # Gross target = desired net gain + spread cost (paid once: entry ask vs exit bid)
+    gross_pct = _EXIT_TARGET_PCT + spread_pct
+    target   = round(price * (1 + gross_pct / 100), 2)
+    breakeven = round(price * (1 + spread_pct / 100), 2)
+    stop_r   = round(stop, 2) if stop > 0 else round(price * 0.97, 2)
+    today    = pd.Timestamp.today().normalize()
     deadline = pd.bdate_range(start=today, periods=_EXIT_HOLD_DAYS + 1)[-1].date()
     lines = [
-        f"SELL  if price >= {target:.2f}  (+{_EXIT_TARGET_PCT:.0f}% target)",
+        f"SELL  if price >= {target:.2f}  (+{_EXIT_TARGET_PCT:.0f}% net after {spread_pct:.2f}% spread)",
+        f"      Break-even at {breakeven:.2f}  (spread cost: {spread_pct:.2f}%)",
         f"CUT   if price <= {stop_r:.2f}  (ATR stop)",
         f"EXIT  by {deadline}  (day {_EXIT_HOLD_DAYS} time-stop)",
         f"EXIT  if Markov flips to Bear",
@@ -492,7 +499,8 @@ def _analyze_from_closes(
         sma_fast=round(cz_sma_fast, 2),
         sma_slow=round(cz_sma_slow, 2),
         conviction_detail=cz_detail,
-        exit_plan=_exit_plan(risk.get("last_price", 0.0), risk.get("stop_price", 0.0), cur_state),
+        exit_plan=_exit_plan(risk.get("last_price", 0.0), risk.get("stop_price", 0.0), cur_state,
+                             spread_pct=getattr(flt, "etoro_spread_pct", 0.15)),
     )
 
 

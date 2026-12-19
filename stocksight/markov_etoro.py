@@ -123,9 +123,13 @@ class EtoroOpenPosition:
     entry_price: float
     stop_loss: float          # 0 if no stop was set
     current_price: float
-    pnl_pct: float
+    bid: float                # live eToro bid
+    ask: float                # live eToro ask
+    spread_pct: float         # (ask-bid)/mid × 100 — actual round-trip cost
+    pnl_pct: float            # gross P&L % from entry to current mid
+    net_pnl_pct: float        # gross P&L minus round-trip spread cost
     markov_state: str         # Bull / Sideways / Bear / Unknown
-    exit_plan: str            # four-line checklist (from _exit_plan)
+    exit_plan: str            # checklist from _exit_plan (spread-adjusted target)
     exit_status: str          # HOLD | TAKE_PROFIT | CUT_LOSS | REGIME_EXIT | UNKNOWN
 
 
@@ -150,12 +154,14 @@ def fetch_etoro_closes(client: Any, symbol: str) -> "Optional[Any]":
 
 
 def _position_exit_status(
-    entry: float, current: float, stop: float, markov_state: str
+    entry: float, current: float, stop: float, markov_state: str,
+    spread_pct: float = 0.15,
 ) -> str:
     if entry <= 0 or current <= 0:
         return "UNKNOWN"
-    pnl_pct = (current / entry - 1.0) * 100.0
-    if pnl_pct >= _EXIT_TARGET_PCT:
+    gross_pct = (current / entry - 1.0) * 100.0
+    # Trigger TAKE_PROFIT only when gross move >= net target + spread cost
+    if gross_pct >= _EXIT_TARGET_PCT + spread_pct:
         return "TAKE_PROFIT"
     if stop > 0 and current <= stop:
         return "CUT_LOSS"
@@ -169,6 +175,7 @@ def fetch_open_positions(
     *,
     markov_flt: Optional[MarkovRegimeFilters] = None,
     use_etoro_data: bool = False,
+    default_spread_pct: float = 0.15,
 ) -> list[EtoroOpenPosition]:
     """
     Fetch all open LONG positions from eToro and annotate each with:
@@ -198,14 +205,27 @@ def fetch_open_positions(
         units = float(pos.get("units") or 0.0)
         amount = float(pos.get("amount") or 0.0)
 
-        # Current price from eToro rates
+        # Current price + actual spread from eToro rates
+        bid = ask = current = 0.0
+        spread_pct = default_spread_pct
         try:
             rate_data = client.rate(iid)
-            current = float(rate_data.get("last") or rate_data.get("ask") or 0.0)
+            bid = float(rate_data.get("bid") or 0.0)
+            ask = float(rate_data.get("ask") or 0.0)
+            last = float(rate_data.get("last") or 0.0)
+            # mid = (bid+ask)/2 if both available, else fall back to last
+            if bid > 0 and ask > 0:
+                mid = (bid + ask) / 2.0
+                current = mid
+                # spread as % of mid — this is the round-trip cost
+                spread_pct = round((ask - bid) / mid * 100.0, 4) if mid > 0 else default_spread_pct
+            elif last > 0:
+                current = last
         except Exception:
-            current = 0.0
+            pass
 
-        pnl_pct = ((current / entry - 1.0) * 100.0) if entry > 0 and current > 0 else 0.0
+        pnl_pct     = round((current / entry - 1.0) * 100.0, 2) if entry > 0 and current > 0 else 0.0
+        net_pnl_pct = round(pnl_pct - spread_pct, 2)
 
         # Markov state — use eToro candles or fall back to yfinance
         markov_state = "Unknown"
@@ -220,9 +240,11 @@ def fetch_open_positions(
         except Exception:
             pass
 
-        # Exit plan uses entry price (not today's last price)
-        ep = _exit_plan(entry, stop if stop > 0 else entry * 0.97, markov_state)
-        status = _position_exit_status(entry, current, stop, markov_state)
+        # Exit plan uses entry price + actual spread cost
+        ep     = _exit_plan(entry, stop if stop > 0 else entry * 0.97, markov_state,
+                            spread_pct=spread_pct)
+        status = _position_exit_status(entry, current, stop, markov_state,
+                                       spread_pct=spread_pct)
 
         out.append(EtoroOpenPosition(
             position_id=int(pos.get("positionID", 0)),
@@ -232,7 +254,11 @@ def fetch_open_positions(
             entry_price=entry,
             stop_loss=stop,
             current_price=current,
-            pnl_pct=round(pnl_pct, 2),
+            bid=bid,
+            ask=ask,
+            spread_pct=spread_pct,
+            pnl_pct=pnl_pct,
+            net_pnl_pct=net_pnl_pct,
             markov_state=markov_state,
             exit_plan=ep,
             exit_status=status,

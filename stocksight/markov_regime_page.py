@@ -211,7 +211,7 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
         # ── Open positions + exit alerts ──────────────────────────────────────
         st.markdown("#### 📋 My open positions & exit alerts")
         pos_cache_key = f"{key}_open_positions"
-        col_src, col_refresh = st.columns([3, 1])
+        col_src, col_spread, col_refresh = st.columns([3, 2, 1])
         with col_src:
             use_etoro_data = st.radio(
                 "Price data for Markov regime",
@@ -224,18 +224,37 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
                     "useful to verify the regime signal is consistent with what eToro showed at entry)."
                 ),
             ) == "eToro candles"
+        with col_spread:
+            default_spread = st.number_input(
+                "Default spread % (if live rate unavailable)",
+                min_value=0.01, max_value=2.0, value=0.15, step=0.01,
+                key=f"{key}_spread_pct",
+                help=(
+                    "eToro earns on the bid-ask spread, not a commission. "
+                    "Live spread is computed from bid/ask when available. "
+                    "This fallback is used when the rate API returns no bid/ask. "
+                    "Typical US large-caps: 0.09%–0.15%. Smaller stocks: up to 0.75%."
+                ),
+            )
         with col_refresh:
             st.write("")   # vertical align
             refresh_pos = st.button("🔄 Refresh", key=f"{key}_refresh_pos")
         src_key = f"{key}_pos_src_flag"
-        src_changed = st.session_state.get(src_key) != use_etoro_data
-        st.session_state[src_key] = use_etoro_data
+        spread_key = f"{key}_pos_spread_flag"
+        src_changed    = st.session_state.get(src_key)     != use_etoro_data
+        spread_changed = st.session_state.get(spread_key)  != default_spread
+        st.session_state[src_key]     = use_etoro_data
+        st.session_state[spread_key]  = default_spread
 
-        if refresh_pos or pos_cache_key not in st.session_state or src_changed:
+        if refresh_pos or pos_cache_key not in st.session_state or src_changed or spread_changed:
             src_label = "eToro candles" if use_etoro_data else "Yahoo Finance"
             with st.spinner(f"Fetching open positions (prices: {src_label})…"):
                 try:
-                    open_pos = fetch_open_positions(client, use_etoro_data=use_etoro_data)
+                    open_pos = fetch_open_positions(
+                        client,
+                        use_etoro_data=use_etoro_data,
+                        default_spread_pct=float(default_spread),
+                    )
                     st.session_state[pos_cache_key] = open_pos
                 except Exception as exc:
                     st.warning(f"Could not fetch positions: {exc}")
@@ -256,12 +275,16 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
             pos_rows = []
             for p in open_pos:
                 icon = _STATUS_ICON.get(p.exit_status, "❓")
+                spread_src = f"{p.spread_pct:.3f}% (live)" if p.bid > 0 and p.ask > 0 else f"{p.spread_pct:.3f}% (default)"
                 pos_rows.append({
                     "Status":        f"{icon} {p.exit_status.replace('_', ' ')}",
                     "Symbol":        p.symbol,
                     "Entry":         p.entry_price,
-                    "Current":       p.current_price,
-                    "P&L %":         p.pnl_pct,
+                    "Bid":           p.bid if p.bid > 0 else None,
+                    "Ask":           p.ask if p.ask > 0 else None,
+                    "Spread":        spread_src,
+                    "P&L % (gross)": p.pnl_pct,
+                    "P&L % (net)":   p.net_pnl_pct,
                     "Markov state":  p.markov_state,
                     "Stop":          p.stop_loss if p.stop_loss > 0 else "—",
                     "Exit plan":     p.exit_plan or "—",
@@ -273,14 +296,20 @@ def _render_etoro_panel(results: list, market: str, key: str) -> None:
                 hide_index=True,
                 use_container_width=True,
                 column_config={
-                    "Status":       st.column_config.TextColumn(width="medium"),
-                    "Entry":        st.column_config.NumberColumn(format="%.2f"),
-                    "Current":      st.column_config.NumberColumn(format="%.2f"),
-                    "P&L %":        st.column_config.NumberColumn(format="%+.2f%%"),
-                    "Stop":         st.column_config.TextColumn(width="small"),
-                    "Exit plan":    st.column_config.TextColumn(width="large",
-                                        help="SELL = +3% target · CUT = ATR stop · EXIT by date = time-stop · EXIT if Bear = regime flip"),
-                    "Amount $":     st.column_config.NumberColumn(format="$%.2f"),
+                    "Status":          st.column_config.TextColumn(width="medium"),
+                    "Entry":           st.column_config.NumberColumn(format="%.2f"),
+                    "Bid":             st.column_config.NumberColumn(format="%.2f"),
+                    "Ask":             st.column_config.NumberColumn(format="%.2f"),
+                    "Spread":          st.column_config.TextColumn(width="small",
+                                           help="Round-trip cost: (ask−bid)/mid. Live when eToro returns bid/ask, else the default above."),
+                    "P&L % (gross)":   st.column_config.NumberColumn(format="%+.2f%%",
+                                           help="Price move from your entry to current mid price."),
+                    "P&L % (net)":     st.column_config.NumberColumn(format="%+.2f%%",
+                                           help="Gross P&L minus the spread cost — what you actually pocket if you sell now."),
+                    "Stop":            st.column_config.TextColumn(width="small"),
+                    "Exit plan":       st.column_config.TextColumn(width="large",
+                                           help="SELL = +3% net target (gross target raised by spread) · CUT = ATR stop · EXIT by date = time-stop · EXIT if Bear = regime flip"),
+                    "Amount $":        st.column_config.NumberColumn(format="$%.2f"),
                 },
             )
             action_needed = [p for p in open_pos if p.exit_status != "HOLD"]
