@@ -86,6 +86,14 @@ def render_markov_regime_page() -> None:
                 key=f"{key}_side",
             )
             require_hmm = st.checkbox("Require HMM agreement", value=False, key=f"{key}_hmm")
+            st.divider()
+            st.markdown("**Zone of Conviction**")
+            ma_conviction = st.checkbox(
+                "Only show Bull signals above 200d MA (SMA₅₀ > SMA₂₀₀)",
+                value=False,
+                key=f"{key}_conviction",
+                help="Filters out Bull signals where price or the 50d MA is below the 200d MA. Bear signals are unaffected.",
+            )
 
     with st.expander("Risk plan (sizing, ATR stop and reversal warnings)", expanded=True):
         st.caption("Sizing is capped by both the planned loss at the stop and the maximum allocation. It is educational, not an order ticket.")
@@ -111,6 +119,7 @@ def render_markov_regime_page() -> None:
         risk_per_trade_pct=float(risk_per_trade),
         max_position_pct=float(max_position),
         atr_stop_multiple=float(atr_multiple),
+        ma_conviction_filter=bool(ma_conviction),
     )
 
     if st.button(f"🎲 RUN {META['nav_title'].upper()} SCAN", type="primary", key=f"{key}_run"):

@@ -173,6 +173,8 @@ def results_to_dataframe(results: list[MarkovRegimeResult]) -> pd.DataFrame:
                 "Planned risk": r.planned_risk_amount,
                 "Stationary Bull %": r.stationary_bull,
                 "Stationary Bear %": r.stationary_bear,
+                "In zone": "✅" if r.conviction_zone else "—",
+                "Zone detail": r.conviction_detail,
                 **{f"link_{k}": v for k, v in (r.links or {}).items()},
             }
         )
@@ -206,6 +208,8 @@ def markov_regime_table(
         "Persistence %": st.column_config.NumberColumn(format="%.1f"),
         "Walk-fwd acc": st.column_config.NumberColumn(format="%.2f"),
         "HMM agrees": st.column_config.TextColumn(width="small"),
+        "In zone": st.column_config.TextColumn(width="small", help="Zone of Conviction: price > SMA₂₀₀ and SMA₅₀ > SMA₂₀₀"),
+        "Zone detail": st.column_config.TextColumn(width="large", help="Why this ticker passes or fails the Zone of Conviction filter"),
         "Position hint": st.column_config.TextColumn(width="medium"),
         "Action": st.column_config.TextColumn(width="medium"),
         "Risk status": st.column_config.TextColumn(width="large"),
