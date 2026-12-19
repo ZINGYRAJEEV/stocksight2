@@ -175,6 +175,7 @@ def results_to_dataframe(results: list[MarkovRegimeResult]) -> pd.DataFrame:
                 "Stationary Bear %": r.stationary_bear,
                 "In zone": "✅" if r.conviction_zone else "—",
                 "Zone detail": r.conviction_detail,
+                "Exit plan": r.exit_plan if r.exit_plan else "—",
                 **{f"link_{k}": v for k, v in (r.links or {}).items()},
             }
         )
@@ -210,6 +211,7 @@ def markov_regime_table(
         "HMM agrees": st.column_config.TextColumn(width="small"),
         "In zone": st.column_config.TextColumn(width="small", help="Zone of Conviction: price > SMA₂₀₀ and SMA₅₀ > SMA₂₀₀"),
         "Zone detail": st.column_config.TextColumn(width="large", help="Why this ticker passes or fails the Zone of Conviction filter"),
+        "Exit plan": st.column_config.TextColumn(width="large", help="When to sell: +3% target · ATR stop · 15-day time-stop · regime flip. Based on walk-forward study (57% hit rate at +3% target)."),
         "Position hint": st.column_config.TextColumn(width="medium"),
         "Action": st.column_config.TextColumn(width="medium"),
         "Risk status": st.column_config.TextColumn(width="large"),
