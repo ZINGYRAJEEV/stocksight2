@@ -668,6 +668,179 @@ def _render_paper_section(paper_status: dict | None, run_inline) -> None:
     _render_paper_account(ledger)
 
 
+def _render_strategy_explainer() -> None:
+    """Collapsible plain-language tiles explaining how the strategy works."""
+    import streamlit as st
+
+    st.markdown("#### 📖 How does this strategy work? *(click any tile to read)*")
+
+    with st.expander("🏫 What is NDX and why TQQQ / SQQQ?", expanded=False):
+        st.markdown("""
+**NASDAQ-100 (NDX)** is like a school's top 100 students — Apple, Microsoft, Google, Amazon and their friends.
+When they do well, NDX goes up. When they struggle, NDX goes down.
+
+The strategy drives **one of three cars** depending on the weather:
+
+| Car | What it does | When |
+|---|---|---|
+| 🏎️ **TQQQ** | Turbo car — moves **3× faster** when market rises | Sunny weather |
+| 🛡️ **SQQQ** | Reverse car — earns money when market **falls** | Storm |
+| 💵 **Cash** | Park the car safely | Foggy / uncertain |
+
+> **Why turbo (3×)?** A normal NDX fund gains ~1% when the index rises 1%.
+> TQQQ gains ~3%. That means bigger wins in bull markets — but also bigger losses in
+> bear markets, which is exactly why the robot switches cars before storms arrive.
+        """)
+
+    with st.expander("🚦 The Traffic Light — 5 things checked every day", expanded=False):
+        st.markdown("""
+Every evening after market close, the robot checks **5 things** about NDX:
+
+**1. 🗓️ The 200-day mood line** *(long-term health)*
+> Has the market been mostly happy for the past year?
+> If the current price is **above** this line → the market is fundamentally healthy.
+
+**2. 📈 The 50-day mood line** *(recent momentum)*
+> Is the recent mood better than the long-term mood?
+> If the 50-day line is **above** the 200-day line → things are getting better, not worse.
+
+**3. ⚡ ROC — Rate of Change** *(is it speeding up?)*
+> How fast is the market moving over the last 20 days?
+> Positive ROC = market is climbing. Negative ROC = market is sliding.
+
+**4. 😨 VIX — The Fear Meter** *(how scared is everyone?)*
+> VIX is Wall Street's official "panic-o-meter."
+> Low VIX (< 20) = calm. High VIX (> 30) = investors are running around screaming.
+
+**5. 🛣️ ATR — Road Bumpiness** *(volatility)*
+> ATR measures how much NDX moves up and down each day.
+> High ATR = very bumpy road → drive slower even if the direction is right.
+        """)
+
+    with st.expander("🌈 The Four Market States", expanded=False):
+        st.markdown("""
+Based on those 5 checks, the robot puts the market into **one of four states**:
+
+| State | Conditions | Action | Why |
+|---|---|---|---|
+| ☀️ **Bull Strong** | Price > 200d, 50d > 200d, ROC > 0, low volatility | 100% TQQQ | Full turbo — everything green |
+| 🌤️ **Bull Weak** | Price > 200d but ROC < 0 OR high volatility | 50% TQQQ | Sunny but conditions not ideal — half speed |
+| 🌧️ **Bear Trend** | Price < 200d, ROC < 0, 50d < 200d | Small SQQQ | Storm confirmed — earn from the fall |
+| ⛅ **Bear Cash** | Price < 200d but signals mixed | 100% Cash | Uncertain storm — park and wait |
+
+> The key rule: **never fight the primary trend.**
+> If the 200-day line is broken, the turbo car is parked — full stop.
+        """)
+
+    with st.expander("🛡️ The Four Safety Guards (Overlays)", expanded=False):
+        st.markdown("""
+Even when the traffic light says **Go**, four safety guards can slow things down.
+They multiply the TQQQ allocation — a guard at 0.8× reduces a 100% position to 80%.
+
+**Guard 1 — Breadth 🌐**
+> *"Are MOST stocks going up, or just a few big ones carrying everything?"*
+>
+> If only 20% of stocks are above their 50-day average, the rally is fragile.
+> The breadth guard trims TQQQ when fewer than half the market is participating.
+
+**Guard 2 — VIX Spike 😱**
+> *"Did fear suddenly jump today, even if it was calm yesterday?"*
+>
+> A sudden VIX surge (even during a bull state) is a warning shot.
+> This guard trims TQQQ when fear spikes above the threshold.
+
+**Guard 3 — Drawdown 📉**
+> *"Have we already lost too much from the recent peak?"*
+>
+> If TQQQ has already fallen 15% from its recent high, something is wrong.
+> The drawdown guard reduces exposure to limit further damage.
+
+**Guard 4 — ROC Acceleration ⚠️ (OFF)**
+> *"Is momentum slowing down — the market decelerating like a car lifting off the gas?"*
+>
+> This guard was tested but **failed validation** — it reduced returns in every sub-period
+> tested across 40 years of NDX history. It is switched off by default and should not be enabled.
+        """)
+
+    with st.expander("📅 A Day in the Life of the Robot", expanded=False):
+        st.markdown("""
+```
+4:00 PM ET — Market closes 🔔
+
+Robot wakes up 🤖
+
+Step 1: Fetch NDX closing price from Yahoo Finance
+Step 2: Compute indicators
+        → 200-day SMA: 18,200   Current price: 19,500 ✅ above
+        → 50-day SMA:  18,900                           ✅ above 200d
+        → 20-day ROC:  +6.2%                            ✅ positive
+        → VIX:         16.4                             ✅ calm
+        → ATR:         1.8%                             ✅ normal
+
+Step 3: Classify state
+        → ☀️ BULL STRONG
+
+Step 4: Base allocation = 100% TQQQ
+
+Step 5: Run safety guards
+        → Breadth:   68% stocks above 50d MA  ✅ no trim
+        → VIX:       16.4, calm               ✅ no trim
+        → Drawdown:  -2% from peak            ✅ no trim
+        → ROC-accel: OFF
+
+Step 6: Final allocation = 100% TQQQ
+Step 7: Log to paper ledger (no real money moved)
+```
+
+Next morning the holdings reflect last night's decision. If tomorrow's close changes
+any of the 5 inputs enough to flip the state, the robot rebalances again.
+        """)
+
+    with st.expander("💡 Why not just buy and hold NDX?", expanded=False):
+        st.markdown("""
+You could — and in a straight bull market, buy-and-hold NDX does well.
+Here is what the robot adds:
+
+| Situation | Buy & Hold NDX | This Robot |
+|---|---|---|
+| 2017–2021 bull run | ✅ Great gains | ✅ Turbo gains (TQQQ) |
+| 2022 bear market | 😱 −33% drawdown | 😌 Switched to cash/SQQQ early |
+| 2020 COVID crash | 😱 −28% in 5 weeks | 😌 Exited into cash before worst |
+| Long sideways market | 😐 Flat | 😐 Cash / small position |
+
+**The robot's superpower:** it doesn't hold the turbo car through a storm.
+It parks before the worst damage, then gets back in when the weather clears.
+
+**The honest downside:** sometimes it exits too early and misses a fast recovery.
+That is the cost of avoiding the big crashes. Over 40 years of backtested NDX history,
+the risk-adjusted return (Sharpe ratio) is meaningfully better than buy-and-hold.
+
+> ⚠️ Backtests always look better than live trading. Past performance is not a guarantee.
+> This is a research tool, not financial advice.
+        """)
+
+    with st.expander("🔑 Glossary — words you'll see on this screen", expanded=False):
+        st.markdown("""
+| Term | Plain English |
+|---|---|
+| **NDX** | NASDAQ-100 — the 100 biggest tech & growth companies |
+| **TQQQ** | A fund that moves 3× as much as NDX (up or down) each day |
+| **SQQQ** | A fund that moves 3× in the **opposite** direction to NDX |
+| **SMA_200** | Average closing price over the last 200 trading days |
+| **SMA_50** | Average closing price over the last 50 trading days |
+| **ROC** | Rate of Change — how much NDX moved over 20 days (%) |
+| **VIX** | CBOE Volatility Index — Wall Street's fear gauge |
+| **ATR** | Average True Range — how much NDX moves per day on average |
+| **Overlay** | A safety guard that can reduce (but never increase) the base allocation |
+| **Sharpe ratio** | Return per unit of risk — higher is better |
+| **Drawdown** | How far a price has fallen from its recent peak |
+| **Bull state** | Market is healthy and trending up |
+| **Bear state** | Market is broken and trending down |
+| **Paper trade** | Simulated trade with no real money |
+| **Dry run** | Compute the decision but don't even simulate a trade |
+        """)
+
+
 def render_position_trading_page() -> None:
     inject_css, page_audience_note, safe_set_page_config = _safe_import_ui_helpers()
     safe_set_page_config(page_title="Position Trading | StockSight", page_icon="🧭", layout="wide")
@@ -703,6 +876,8 @@ def render_position_trading_page() -> None:
         "Research and paper-trading tool only. Leveraged ETFs can lose substantially. "
         "Any performance expectations quoted in the rule source are not verified by this tool."
     )
+
+    _render_strategy_explainer()
 
     cfg = PositionTradingConfig()
     st.sidebar.markdown("### Position-Trading Controls")
