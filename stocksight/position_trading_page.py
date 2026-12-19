@@ -901,17 +901,77 @@ def render_position_trading_page() -> None:
             help="Used in In-app mode for backtest initial capital and initial paper/screener reference. CLI subprocess defaults to $100,000.",
         )
     )
-    use_breadth = st.sidebar.checkbox(
-        "Provide Nasdaq breadth manually",
-        value=False,
-        help="Optional % of Nasdaq stocks above their 200-day SMA. Applies only to today's signal, screener, and paper step (not historical backtests).",
+    # --- Nasdaq breadth -------------------------------------------------------
+    _etoro_breadth_ok = False
+    try:
+        from etoro_client import EtoroClient as _EC
+        _etoro_breadth_ok = bool(_EC().api_key)
+    except Exception:
+        pass
+
+    _breadth_options = ["None (skip filter)", "Enter manually"]
+    if _etoro_breadth_ok:
+        _breadth_options.append("Auto-fetch from eToro")
+
+    _breadth_mode = st.sidebar.radio(
+        "Nasdaq breadth source",
+        _breadth_options,
+        index=0,
+        help=(
+            "% of NDX stocks above 50d SMA feeds the breadth overlay. "
+            "'Auto-fetch from eToro' queries ~100 NDX tickers via the eToro candles API "
+            "(takes ~1-2 min; result is cached for the rest of the session)."
+        ),
     )
-    breadth_pct = (
-        st.sidebar.number_input("% of Nasdaq stocks above 200d SMA", min_value=0.0, max_value=100.0, value=50.0, step=1.0)
-        if use_breadth else None
-    )
-    if not use_breadth:
-        st.sidebar.caption("No breadth feed is built in: the breadth filter is skipped (shown as unavailable).")
+
+    breadth_pct: float | None = None
+    if _breadth_mode == "Enter manually":
+        breadth_pct = st.sidebar.number_input(
+            "% of Nasdaq stocks above 50d SMA", min_value=0.0, max_value=100.0, value=50.0, step=1.0
+        )
+    elif _breadth_mode == "Auto-fetch from eToro":
+        from datetime import date as _date
+        _cache_key = f"breadth_etoro_{_date.today().isoformat()}"
+        _cached_breadth = st.session_state.get(_cache_key)
+        if _cached_breadth is not None:
+            breadth_pct = _cached_breadth["pct"]
+            _d = _cached_breadth
+            st.sidebar.success(
+                f"Breadth: **{breadth_pct:.1f}%** above 50d SMA  \n"
+                f"({_d['above']} above · {_d['below']} below · {_d['failed']} failed / {_d['total']} tickers)"
+            )
+        else:
+            st.sidebar.caption("Click to fetch breadth from eToro candles (~100 NDX tickers).")
+            if st.sidebar.button("Fetch breadth from eToro", key="btn_fetch_breadth"):
+                from breadth_etoro import compute_ndx_breadth_etoro as _compute_breadth
+                from etoro_client import EtoroClient as _EtoroClient
+                _progress_bar = st.sidebar.progress(0, text="Fetching…")
+                _status_text = st.sidebar.empty()
+
+                def _on_progress(cur, tot, sym):
+                    _progress_bar.progress(cur / tot, text=f"{sym} ({cur}/{tot})")
+                    _status_text.caption(f"Checking {sym}…")
+
+                try:
+                    _pct, _details = _compute_breadth(_EtoroClient(), progress_cb=_on_progress)
+                    _progress_bar.empty()
+                    _status_text.empty()
+                    st.session_state[_cache_key] = {"pct": _pct, **_details}
+                    if _pct is not None:
+                        breadth_pct = _pct
+                        st.sidebar.success(
+                            f"Breadth: **{_pct:.1f}%** above 50d SMA  \n"
+                            f"({_details['above']} above · {_details['below']} below · "
+                            f"{_details['failed']} failed / {_details['total']} tickers)"
+                        )
+                    else:
+                        st.sidebar.warning("Too few tickers returned data — breadth skipped.")
+                except Exception as _e:
+                    _progress_bar.empty()
+                    _status_text.empty()
+                    st.sidebar.error(f"eToro breadth fetch failed: {_e}")
+    else:
+        st.sidebar.caption("No breadth feed: the breadth filter is skipped (shown as unavailable).")
     etf_source = st.sidebar.selectbox(
         "Real-ETF data source",
         ("yahoo", "polygon"),
