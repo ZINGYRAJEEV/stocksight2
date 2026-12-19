@@ -905,7 +905,7 @@ def render_position_trading_page() -> None:
     _etoro_breadth_ok = False
     try:
         from etoro_client import EtoroClient as _EC
-        _etoro_breadth_ok = bool(_EC().api_key)
+        _etoro_breadth_ok = bool(_EC().settings.api_key)
     except Exception:
         pass
 
