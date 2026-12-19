@@ -58,6 +58,10 @@ class MarkovRegimeFilters:
     risk_per_trade_pct: float = 1.0
     max_position_pct: float = 20.0
     atr_stop_multiple: float = 2.5
+    # Zone of Conviction filter (opt-in)
+    ma_conviction_filter: bool = False
+    ma_fast: int = 50   # fast MA window
+    ma_slow: int = 200  # slow MA window (200d institutional standard)
 
 
 @dataclass
@@ -100,6 +104,11 @@ class MarkovRegimeResult:
     risk_flags: list[str] = field(default_factory=list)
     matrix_flat: list[float] = field(default_factory=list)
     links: dict[str, str] = field(default_factory=dict)
+    # Zone of Conviction fields (always populated, filter is opt-in)
+    conviction_zone: bool = False
+    sma_fast: float = 0.0
+    sma_slow: float = 0.0
+    conviction_detail: str = ""
 
 
 @dataclass
@@ -336,6 +345,45 @@ def _risk_plan(hist: pd.DataFrame, signal: float, flt: MarkovRegimeFilters) -> d
     }
 
 
+def _conviction_zone(
+    closes: pd.Series,
+    flt: MarkovRegimeFilters,
+) -> tuple[bool, float, float, str]:
+    """
+    Evaluate the Zone of Conviction for a price series.
+
+    Returns (passes, sma_fast, sma_slow, detail).
+    Requires >= ma_slow bars; returns (False, 0.0, 0.0, reason) when not.
+    Applies only to Bull signals — callers must check sig_use > 0 before gating.
+    """
+    min_bars = flt.ma_slow + 10
+    valid = closes.dropna()
+    if len(valid) < min_bars:
+        return (
+            False, 0.0, 0.0,
+            f"Insufficient history ({len(valid)} bars, need {min_bars})",
+        )
+    sma_fast = float(valid.rolling(flt.ma_fast).mean().iloc[-1])
+    sma_slow = float(valid.rolling(flt.ma_slow).mean().iloc[-1])
+    price = float(valid.iloc[-1])
+
+    if price <= sma_slow:
+        return (
+            False, sma_fast, sma_slow,
+            f"Price {price:.2f} ≤ SMA_{flt.ma_slow} {sma_slow:.2f} — below macro trend",
+        )
+    if sma_fast <= sma_slow:
+        return (
+            False, sma_fast, sma_slow,
+            f"SMA_{flt.ma_fast} {sma_fast:.2f} ≤ SMA_{flt.ma_slow} {sma_slow:.2f} — no golden alignment",
+        )
+    return (
+        True, sma_fast, sma_slow,
+        f"In zone: price {price:.2f} > SMA_{flt.ma_slow} {sma_slow:.2f}, "
+        f"SMA_{flt.ma_fast} {sma_fast:.2f} > SMA_{flt.ma_slow}",
+    )
+
+
 def _analyze_from_closes(
     raw: str,
     closes: pd.Series,
@@ -367,6 +415,11 @@ def _analyze_from_closes(
     if flt.signal_side == "short" and sig_use > -flt.min_signal:
         return None
     if flt.signal_side == "any" and abs(sig_use) < flt.min_signal:
+        return None
+
+    # Zone of Conviction — gate Bull signals only; Bear signals remain valid
+    cz_passes, cz_sma_fast, cz_sma_slow, cz_detail = _conviction_zone(closes, flt)
+    if flt.ma_conviction_filter and sig_use > 0 and not cz_passes:
         return None
 
     hmm = _simple_kmeans_hmm(closes, flt)
@@ -405,6 +458,10 @@ def _analyze_from_closes(
         **risk,
         matrix_flat=[round(float(x) * 100, 2) for x in mat.flatten()],
         links=get_stock_links(raw),
+        conviction_zone=cz_passes,
+        sma_fast=round(cz_sma_fast, 2),
+        sma_slow=round(cz_sma_slow, 2),
+        conviction_detail=cz_detail,
     )
 
 
