@@ -909,7 +909,7 @@ def render_position_trading_page() -> None:
     except Exception:
         pass
 
-    _breadth_options = ["None (skip filter)", "Enter manually"]
+    _breadth_options = ["None (skip filter)", "Enter manually", "Auto-fetch from Yahoo Finance"]
     if _etoro_breadth_ok:
         _breadth_options.append("Auto-fetch from eToro")
 
@@ -918,9 +918,9 @@ def render_position_trading_page() -> None:
         _breadth_options,
         index=0,
         help=(
-            "% of NDX stocks above 50d SMA feeds the breadth overlay. "
-            "'Auto-fetch from eToro' queries ~100 NDX tickers via the eToro candles API "
-            "(takes ~1-2 min; result is cached for the rest of the session)."
+            "% of NDX-100 stocks above 50d SMA feeds the breadth overlay.  "
+            "Yahoo Finance: one batch download (~5-10 s), no keys needed.  "
+            "eToro: queries each ticker individually (~1-2 min), requires API keys."
         ),
     )
 
@@ -929,22 +929,38 @@ def render_position_trading_page() -> None:
         breadth_pct = st.sidebar.number_input(
             "% of Nasdaq stocks above 50d SMA", min_value=0.0, max_value=100.0, value=50.0, step=1.0
         )
-    elif _breadth_mode == "Auto-fetch from eToro":
+    elif _breadth_mode in ("Auto-fetch from Yahoo Finance", "Auto-fetch from eToro"):
         from datetime import date as _date
-        _cache_key = f"breadth_etoro_{_date.today().isoformat()}"
+        _src_tag = "yahoo" if _breadth_mode == "Auto-fetch from Yahoo Finance" else "etoro"
+        _cache_key = f"breadth_{_src_tag}_{_date.today().isoformat()}"
         _cached_breadth = st.session_state.get(_cache_key)
         if _cached_breadth is not None:
-            breadth_pct = _cached_breadth["pct"]
+            _pct_cached = _cached_breadth["pct"]
+            breadth_pct = _pct_cached
             _d = _cached_breadth
-            st.sidebar.success(
-                f"Breadth: **{breadth_pct:.1f}%** above 50d SMA  \n"
-                f"({_d['above']} above · {_d['below']} below · {_d['failed']} failed / {_d['total']} tickers)"
-            )
+            if _pct_cached is not None:
+                st.sidebar.success(
+                    f"Breadth ({_src_tag}): **{_pct_cached:.1f}%** above 50d SMA  \n"
+                    f"({_d['above']} above · {_d['below']} below · {_d['failed']} failed / {_d['total']} tickers)"
+                )
+            else:
+                st.sidebar.warning("Too few tickers returned data — breadth skipped.")
         else:
-            st.sidebar.caption("Click to fetch breadth from eToro candles (~100 NDX tickers).")
-            if st.sidebar.button("Fetch breadth from eToro", key="btn_fetch_breadth"):
-                from breadth_etoro import compute_ndx_breadth_etoro as _compute_breadth
-                from etoro_client import EtoroClient as _EtoroClient
+            _btn_label = (
+                "Fetch breadth from Yahoo Finance" if _src_tag == "yahoo"
+                else "Fetch breadth from eToro"
+            )
+            _hint = (
+                "One batch download for ~100 NDX tickers (~5-10 s)."
+                if _src_tag == "yahoo"
+                else "Queries each of ~100 NDX tickers via eToro candles API (~1-2 min)."
+            )
+            st.sidebar.caption(_hint)
+            if st.sidebar.button(_btn_label, key=f"btn_fetch_breadth_{_src_tag}"):
+                from breadth_etoro import (
+                    compute_ndx_breadth_etoro as _breadth_etoro,
+                    compute_ndx_breadth_yahoo as _breadth_yahoo,
+                )
                 _progress_bar = st.sidebar.progress(0, text="Fetching…")
                 _status_text = st.sidebar.empty()
 
@@ -953,14 +969,18 @@ def render_position_trading_page() -> None:
                     _status_text.caption(f"Checking {sym}…")
 
                 try:
-                    _pct, _details = _compute_breadth(_EtoroClient(), progress_cb=_on_progress)
+                    if _src_tag == "yahoo":
+                        _pct, _details = _breadth_yahoo(progress_cb=_on_progress)
+                    else:
+                        from etoro_client import EtoroClient as _EtoroClient
+                        _pct, _details = _breadth_etoro(_EtoroClient(), progress_cb=_on_progress)
                     _progress_bar.empty()
                     _status_text.empty()
                     st.session_state[_cache_key] = {"pct": _pct, **_details}
                     if _pct is not None:
                         breadth_pct = _pct
                         st.sidebar.success(
-                            f"Breadth: **{_pct:.1f}%** above 50d SMA  \n"
+                            f"Breadth ({_src_tag}): **{_pct:.1f}%** above 50d SMA  \n"
                             f"({_details['above']} above · {_details['below']} below · "
                             f"{_details['failed']} failed / {_details['total']} tickers)"
                         )
@@ -969,7 +989,7 @@ def render_position_trading_page() -> None:
                 except Exception as _e:
                     _progress_bar.empty()
                     _status_text.empty()
-                    st.sidebar.error(f"eToro breadth fetch failed: {_e}")
+                    st.sidebar.error(f"Breadth fetch failed: {_e}")
     else:
         st.sidebar.caption("No breadth feed: the breadth filter is skipped (shown as unavailable).")
     etf_source = st.sidebar.selectbox(

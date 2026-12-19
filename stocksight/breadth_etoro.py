@@ -1,4 +1,9 @@
-"""Compute NASDAQ-100 market breadth (% of stocks above 50-day SMA) using eToro candles."""
+"""Compute NASDAQ-100 market breadth (% of stocks above 50-day SMA).
+
+Supports two data sources:
+  compute_ndx_breadth_yahoo()  — batch yfinance download, no keys needed, fast (~5s)
+  compute_ndx_breadth_etoro()  — eToro candles API, requires API keys, slower (~1-2 min)
+"""
 
 from __future__ import annotations
 
@@ -62,6 +67,67 @@ def compute_ndx_breadth_etoro(
                 continue
             current = float(closes.iloc[-1])
             sma50 = float(closes.rolling(50).mean().iloc[-1])
+            if current > sma50:
+                above += 1
+            else:
+                below += 1
+        except Exception:
+            failed += 1
+
+    total_valid = above + below
+    breadth_pct = (above / total_valid * 100.0) if total_valid >= 10 else None
+    return breadth_pct, {"above": above, "below": below, "failed": failed, "total": total}
+
+
+def compute_ndx_breadth_yahoo(
+    *,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[Optional[float], dict]:
+    """Fetch NDX-100 closes from Yahoo Finance (batch) and return % above 50d SMA.
+
+    Uses a single yfinance.download() call for all tickers — typically completes in ~5-10 s.
+
+    Returns:
+        (breadth_pct, details) where details has keys above/below/failed/total.
+        breadth_pct is None when fewer than 10 tickers succeed.
+    """
+    import pandas as pd
+    import yfinance as yf
+
+    tickers = NDX_100
+    total = len(tickers)
+
+    if progress_cb:
+        progress_cb(0, total, "downloading…")
+
+    try:
+        raw = yf.download(tickers, period="3mo", progress=False, auto_adjust=True)
+    except Exception:
+        return None, {"above": 0, "below": 0, "failed": total, "total": total}
+
+    # yfinance returns MultiIndex columns (metric, ticker) for multi-ticker downloads
+    if isinstance(raw.columns, pd.MultiIndex):
+        closes_df: pd.DataFrame = raw["Close"]
+    else:
+        closes_df = raw[["Close"]].rename(columns={"Close": tickers[0]})
+
+    above = 0
+    below = 0
+    failed = 0
+
+    for i, sym in enumerate(tickers):
+        if progress_cb:
+            progress_cb(i + 1, total, sym)
+        try:
+            if sym not in closes_df.columns:
+                failed += 1
+                continue
+            series = closes_df[sym].dropna()
+            if len(series) < 51:
+                failed += 1
+                continue
+            current = float(series.iloc[-1])
+            sma50 = float(series.rolling(50).mean().iloc[-1])
             if current > sma50:
                 above += 1
             else:
