@@ -20,6 +20,13 @@ from position_trading_strategy import (
 )
 
 
+@st.cache_data(ttl=86_400, show_spinner=False)
+def _fetch_breadth_yahoo() -> tuple:
+    """Fetch NDX-100 breadth from Yahoo Finance, cached for 24 h."""
+    from breadth_etoro import compute_ndx_breadth_yahoo
+    return compute_ndx_breadth_yahoo()
+
+
 _SECTION_SIGNAL = "🎯 Signal & Dry-Run Screener"
 _SECTION_BACKTEST = "📈 Dry-Run Backtest (±3x Proxy)"
 _SECTION_REAL_ETF = "🧪 Real-ETF Validation"
@@ -901,97 +908,15 @@ def render_position_trading_page() -> None:
             help="Used in In-app mode for backtest initial capital and initial paper/screener reference. CLI subprocess defaults to $100,000.",
         )
     )
-    # --- Nasdaq breadth -------------------------------------------------------
-    _etoro_breadth_ok = False
-    try:
-        from etoro_client import EtoroClient as _EC
-        _etoro_breadth_ok = bool(_EC().settings.api_key)
-    except Exception:
-        pass
-
-    _breadth_options = ["None (skip filter)", "Enter manually", "Auto-fetch from Yahoo Finance"]
-    if _etoro_breadth_ok:
-        _breadth_options.append("Auto-fetch from eToro")
-
-    _breadth_mode = st.sidebar.radio(
-        "Nasdaq breadth source",
-        _breadth_options,
-        index=0,
+    _use_breadth = st.sidebar.checkbox(
+        "NDX breadth overlay",
+        value=True,
         help=(
-            "% of NDX-100 stocks above 50d SMA feeds the breadth overlay.  "
-            "Yahoo Finance: one batch download (~5-10 s), no keys needed.  "
-            "eToro: queries each ticker individually (~1-2 min), requires API keys."
+            "Auto-fetches % of NDX-100 stocks above their 50d SMA from Yahoo Finance "
+            "(one batch download, cached for 24 h). Trims TQQQ when breadth < 50%."
         ),
     )
-
-    breadth_pct: float | None = None
-    if _breadth_mode == "Enter manually":
-        breadth_pct = st.sidebar.number_input(
-            "% of Nasdaq stocks above 50d SMA", min_value=0.0, max_value=100.0, value=50.0, step=1.0
-        )
-    elif _breadth_mode in ("Auto-fetch from Yahoo Finance", "Auto-fetch from eToro"):
-        from datetime import date as _date
-        _src_tag = "yahoo" if _breadth_mode == "Auto-fetch from Yahoo Finance" else "etoro"
-        _cache_key = f"breadth_{_src_tag}_{_date.today().isoformat()}"
-        _cached_breadth = st.session_state.get(_cache_key)
-        if _cached_breadth is not None:
-            _pct_cached = _cached_breadth["pct"]
-            breadth_pct = _pct_cached
-            _d = _cached_breadth
-            if _pct_cached is not None:
-                st.sidebar.success(
-                    f"Breadth ({_src_tag}): **{_pct_cached:.1f}%** above 50d SMA  \n"
-                    f"({_d['above']} above · {_d['below']} below · {_d['failed']} failed / {_d['total']} tickers)"
-                )
-            else:
-                st.sidebar.warning("Too few tickers returned data — breadth skipped.")
-        else:
-            _btn_label = (
-                "Fetch breadth from Yahoo Finance" if _src_tag == "yahoo"
-                else "Fetch breadth from eToro"
-            )
-            _hint = (
-                "One batch download for ~100 NDX tickers (~5-10 s)."
-                if _src_tag == "yahoo"
-                else "Queries each of ~100 NDX tickers via eToro candles API (~1-2 min)."
-            )
-            st.sidebar.caption(_hint)
-            if st.sidebar.button(_btn_label, key=f"btn_fetch_breadth_{_src_tag}"):
-                from breadth_etoro import (
-                    compute_ndx_breadth_etoro as _breadth_etoro,
-                    compute_ndx_breadth_yahoo as _breadth_yahoo,
-                )
-                _progress_bar = st.sidebar.progress(0, text="Fetching…")
-                _status_text = st.sidebar.empty()
-
-                def _on_progress(cur, tot, sym):
-                    _progress_bar.progress(cur / tot, text=f"{sym} ({cur}/{tot})")
-                    _status_text.caption(f"Checking {sym}…")
-
-                try:
-                    if _src_tag == "yahoo":
-                        _pct, _details = _breadth_yahoo(progress_cb=_on_progress)
-                    else:
-                        from etoro_client import EtoroClient as _EtoroClient
-                        _pct, _details = _breadth_etoro(_EtoroClient(), progress_cb=_on_progress)
-                    _progress_bar.empty()
-                    _status_text.empty()
-                    st.session_state[_cache_key] = {"pct": _pct, **_details}
-                    if _pct is not None:
-                        breadth_pct = _pct
-                        st.sidebar.success(
-                            f"Breadth ({_src_tag}): **{_pct:.1f}%** above 50d SMA  \n"
-                            f"({_details['above']} above · {_details['below']} below · "
-                            f"{_details['failed']} failed / {_details['total']} tickers)"
-                        )
-                    else:
-                        st.sidebar.warning("Too few tickers returned data — breadth skipped.")
-                except Exception as _e:
-                    _progress_bar.empty()
-                    _status_text.empty()
-                    st.sidebar.error(f"Breadth fetch failed: {_e}")
-    else:
-        st.sidebar.caption("No breadth feed: the breadth filter is skipped (shown as unavailable).")
+    breadth_pct: float | None = None  # resolved in main flow below
     etf_source = st.sidebar.selectbox(
         "Real-ETF data source",
         ("yahoo", "polygon"),
@@ -1073,6 +998,17 @@ def render_position_trading_page() -> None:
     ind = compute_indicators(ndx, cfg)
     last_date = ind.index[-1] if not ind.empty else None
     vix_now = latest_aligned_value(vix_df, last_date)
+
+    # Auto-fetch breadth (cached 24 h via @st.cache_data)
+    _breadth_details: dict = {}
+    if _use_breadth:
+        try:
+            with st.spinner("Fetching NDX-100 breadth from Yahoo Finance…"):
+                _bpct, _breadth_details = _fetch_breadth_yahoo()
+            breadth_pct = _bpct
+        except Exception as _be:
+            st.warning(f"Breadth fetch failed ({_be}); breadth overlay skipped.")
+
     allocation = evaluate_position(ndx, cfg, vix=vix_now, breadth_pct=breadth_pct)
     values = allocation.indicators
 
@@ -1119,6 +1055,21 @@ def render_position_trading_page() -> None:
     c4.metric("20d ROC", _fmt("roc_pct", "{:+.2f}%"))
     c5.metric("ATR(20) / Close", "n/a" if values.get("atr_pct") is None else f"{values['atr_pct']:.2%}")
     c6.metric("VIX", _fmt("vix", "{:.1f}"))
+    _breadth_label = (
+        f"{breadth_pct:.1f}%" if breadth_pct is not None
+        else ("off" if not _use_breadth else "unavailable")
+    )
+    _breadth_help = (
+        f"{_breadth_details.get('above', '?')} above · "
+        f"{_breadth_details.get('below', '?')} below · "
+        f"{_breadth_details.get('failed', '?')} failed / "
+        f"{_breadth_details.get('total', '?')} NDX-100 tickers · "
+        "source: Yahoo Finance (cached 24 h)"
+    ) if breadth_pct is not None else "NDX breadth overlay — toggle in sidebar"
+    c7, c8, c9 = st.columns(3)
+    c7.metric("NDX breadth", _breadth_label, help=_breadth_help)
+    c8.metric("Breadth filter", "🟢 active" if breadth_pct is not None else "⚪ skipped")
+    c9.metric("Overlay guard", "trim TQQQ" if (breadth_pct is not None and breadth_pct < 50) else "no trim")
     st.caption(
         f"Data as of **{date_label}** · "
         + (f"Force-refreshed at {st.session_state['pt_last_refresh']} · " if st.session_state.get("pt_last_refresh") else "")
