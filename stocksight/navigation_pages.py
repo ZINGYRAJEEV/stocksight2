@@ -174,15 +174,6 @@ def page_position_trading() -> None:
     render_position_trading_page()
 
 
-def page_nifty_position() -> None:
-    try:
-        from .nifty_position_page import render_nifty_position_page
-    except ImportError:
-        from nifty_position_page import render_nifty_position_page
-
-    render_nifty_position_page()
-
-
 def page_etoro_trading() -> None:
     try:
         from .etoro_trading_page import render_etoro_trading_page
