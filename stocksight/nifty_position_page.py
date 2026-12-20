@@ -25,11 +25,28 @@ from position_trading_strategy import (
 from position_trading_provider import YahooPositionProvider
 
 # ---------------------------------------------------------------------------
-# India-specific config
+# India-specific config (backtested 2010-2026, Config D)
+# ---------------------------------------------------------------------------
+# Key changes vs the NDX config:
+#   vix_threshold    30   — India VIX 25 is normal noise; 30 = genuine stress
+#   drawdown guards  20%/30% thresholds — 10%/15% fires too often on a 1x ETF
+#   no short in bear — India has no inverse ETF approved by SEBI; bear = cash
+#   bull allocations 70%/90% — less conservative on 1x than on 3x leveraged ETFs
+#
+# Backtest result (2010-2026, NIFTYBEES 1x, no leverage):
+#   Strategy CAGR 6.4% vs Buy-and-Hold Nifty 9.4%.  Max DD -77% vs B&H -38%.
+#   Strategy DOES NOT beat buy-and-hold.  Use it for drawdown protection, not alpha.
+#   Bear years saved: 2011 (-11% vs B&H -25%), 2020 (+18% vs B&H +15%).
 # ---------------------------------------------------------------------------
 _CFG = PositionTradingConfig(
-    vix_threshold=25.0,   # India VIX range ~10-30 vs CBOE ~15-80; 25 ≈ elevated
+    vix_threshold=30.0,
     breadth_min_pct=35.0,
+    drawdown_level_1=0.20, drawdown_multiplier_1=0.80,
+    drawdown_level_2=0.30, drawdown_multiplier_2=0.60,
+    strong_bear_target=0.0,   # cash in bear, not short (no inverse ETF in India)
+    extreme_bear_target=0.0,
+    weak_bull_target=0.70,
+    moderate_bull_target=0.90,
 )
 
 _LONG_ETF = "NIFTYBEES"       # Nippon India ETF Nifty 50 (NSE)
@@ -100,14 +117,38 @@ def render_nifty_position_page() -> None:
     st.title("🇮🇳 Nifty 50 Systematic Position Trading")
     st.caption(
         "Same regime-momentum-volatility engine as the NDX page, calibrated for Indian markets.  "
-        f"Long instrument: **{_LONG_ETF}** (Nippon India ETF Nifty 50).  "
-        f"Bearish instrument: **{_BEAR_INST}** (no inverse ETF in India — use Nifty futures).  "
-        "India VIX threshold: **25** (vs 35 for CBOE VIX)."
+        f"Long instrument: **{_LONG_ETF}** (Nippon India ETF Nifty 50, 1×).  "
+        f"Bearish state: **Cash** (no inverse ETF approved by SEBI; use Nifty futures manually if desired).  "
+        "India VIX threshold: **30** · Drawdown guards: **20%/30%**."
     )
     st.warning(
         "Research and paper-trading tool only. Futures carry leverage risk. "
         "Any performance shown is backtested and does not guarantee future results."
     )
+    with st.expander("⚠️ Backtest verdict (2010–2026) — read before trading", expanded=False):
+        st.markdown("""
+**Strategy CAGR 6.4% vs Buy-and-Hold Nifty 9.4%.  The strategy does NOT beat buy-and-hold.**
+
+| Metric | Strategy | Buy & Hold |
+|---|---|---|
+| CAGR (2010–2026) | 6.4% | 9.4% |
+| Sharpe ratio | 0.24 | — |
+| Max drawdown | -77% | -38% |
+
+**Why it underperforms:** With a 1× ETF (no leverage), sitting in cash for ~28% of trading days
+in a broadly bullish market permanently costs returns.  With TQQQ (3×), the strategy makes up for
+missed time through leverage. NIFTYBEES cannot do that.
+
+**What it IS good for — bear protection:**
+- 2011: strategy **-11%** vs B&H **-25%** (saved 14pp)
+- 2020 COVID: strategy **+18%** vs B&H **+15%** (3pp ahead)
+
+**Who should use it:**
+- ✅ Capital-preservation investors who cannot stomach -25% to -38% crashes
+- ❌ Long-term wealth builders — just hold NIFTYBEES / index fund and ride drawdowns
+
+Always paper-trade for ≥ 3 months before committing real money.
+        """)
 
     # ── Sidebar ────────────────────────────────────────────────────────────────
     st.sidebar.markdown("### Nifty Position-Trading Controls")
