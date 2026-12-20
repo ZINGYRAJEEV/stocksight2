@@ -1077,6 +1077,54 @@ def render_position_trading_page() -> None:
         f"Target: **TQQQ {allocation.tqqq_target:.0%} / SQQQ {allocation.sqqq_target:.0%} / Cash {allocation.cash_target:.0%}**"
     )
 
+    # ── Sell / reduce alert panel ─────────────────────────────────────────────
+    _alerts: list[tuple[str, str]] = []   # (severity, message)  severity: "🔴" | "🟠" | "🟡"
+
+    _state = allocation.state
+    _tqqq = allocation.tqqq_target
+    _sqqq = allocation.sqqq_target
+
+    # Primary exit: TQQQ should be zero
+    if _state in ("EXTREME_BEAR", "STRONG_BEAR"):
+        _alerts.append(("🔴", f"**SELL ALL TQQQ** — state is `{_state}`. NDX is below its 200d SMA with negative momentum. Target: SQQQ {_sqqq:.0%}."))
+    elif _state in ("BEAR_RECOVERY", "BEAR_CASH"):
+        _alerts.append(("🔴", f"**SELL ALL TQQQ** — state is `{_state}`. NDX is below its 200d SMA. Hold cash — do not buy SQQQ yet."))
+
+    # Partial reduce
+    elif _state == "WEAK_BULL":
+        _alerts.append(("🟠", f"**REDUCE TQQQ to 50%** — state is `WEAK_BULL`. NDX is above 200d SMA but 20d ROC is negative. Trim position."))
+    elif _state == "MODERATE_BULL":
+        _alerts.append(("🟡", f"**HOLD TQQQ at 75%** — state is `MODERATE_BULL`. Not all bull conditions met (ATR or trend not strong enough for full allocation)."))
+
+    # Overlay trims on top of state
+    for _ov in allocation.overlays:
+        if _ov.get("status") == "applied":
+            _name = _ov["name"]
+            _detail = _ov.get("detail", "")
+            if _name == "breadth":
+                _alerts.append(("🟠", f"**BREADTH GUARD fired** — {_detail}. TQQQ allocation halved by breadth overlay."))
+            elif _name == "vix":
+                _alerts.append(("🟠", f"**VIX GUARD fired** — {_detail}. TQQQ allocation halved by VIX overlay."))
+            elif _name == "drawdown":
+                _alerts.append(("🟠", f"**DRAWDOWN GUARD fired** — {_detail}."))
+
+    # All-clear
+    if not _alerts and _state == "STRONG_BULL":
+        _alerts.append(("🟢", "**No sell signal** — `STRONG_BULL`: NDX above 200d SMA, 50d > 200d, positive ROC, low volatility. Hold TQQQ 100%."))
+    elif not _alerts:
+        _alerts.append(("🟢", f"**No sell signal** — state is `{_state}`. Hold current allocation."))
+
+    st.markdown("### 🚨 Today's sell / reduce signal")
+    for _sev, _msg in _alerts:
+        if _sev == "🔴":
+            st.error(f"{_sev} {_msg}")
+        elif _sev == "🟠":
+            st.warning(f"{_sev} {_msg}")
+        elif _sev == "🟡":
+            st.info(f"{_sev} {_msg}")
+        else:
+            st.success(f"{_sev} {_msg}")
+
     st.divider()
     st.markdown("**Navigate sections** (results stay saved while you switch views)")
     active_section = st.radio(
