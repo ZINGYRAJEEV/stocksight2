@@ -1087,8 +1087,23 @@ def render_position_trading_page() -> None:
     # Primary exit: TQQQ should be zero
     if _state in ("EXTREME_BEAR", "STRONG_BEAR"):
         _alerts.append(("🔴", f"**SELL ALL TQQQ** — state is `{_state}`. NDX is below its 200d SMA with negative momentum. Target: SQQQ {_sqqq:.0%}."))
-    elif _state in ("BEAR_RECOVERY", "BEAR_CASH"):
-        _alerts.append(("🔴", f"**SELL ALL TQQQ** — state is `{_state}`. NDX is below its 200d SMA. Hold cash — do not buy SQQQ yet."))
+    elif _state == "BEAR_RECOVERY":
+        _alerts.append(("🔴",
+            "**SELL ALL TQQQ, hold cash — do NOT buy SQQQ yet.** "
+            "State: `BEAR_RECOVERY`. NDX is below its 200d SMA (macro is bearish) "
+            "but the 20d ROC is **positive** — the market is currently rallying. "
+            "SQQQ profits only when price falls; buying it into an upward move loses money immediately. "
+            "Bear-market bounces are often the sharpest moves of the cycle. "
+            "**Wait for confirmation:** if ROC turns negative → SQQQ (`STRONG_BEAR`). "
+            "If price crosses back above 200d SMA → TQQQ. Cash costs nothing while you wait."
+        ))
+    elif _state == "BEAR_CASH":
+        _alerts.append(("🔴",
+            "**SELL ALL TQQQ, hold cash.** "
+            "State: `BEAR_CASH`. NDX is below its 200d SMA but there is no confirmed downtrend yet "
+            "(ROC is not clearly negative and 50d SMA has not crossed below 200d SMA). "
+            "Not safe to buy TQQQ; not confirmed enough to short with SQQQ. Hold cash and wait."
+        ))
 
     # Partial reduce
     elif _state == "WEAK_BULL":
