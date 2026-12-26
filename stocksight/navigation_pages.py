@@ -165,6 +165,15 @@ def page_intraday_autopilot() -> None:
     exec_stocksight_page("Intraday Autopilot.py")
 
 
+def page_corporate_analysis() -> None:
+    try:
+        from .corporate_analysis_page import render_corporate_analysis_page
+    except ImportError:
+        from corporate_analysis_page import render_corporate_analysis_page
+
+    render_corporate_analysis_page()
+
+
 def page_position_trading() -> None:
     try:
         from .position_trading_page import render_position_trading_page

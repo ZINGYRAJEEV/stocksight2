@@ -31,6 +31,7 @@ def _import_navigation_pages():
         "page_buy_hold_avoid",
         "page_extreme_oversold",
         "page_algo_strategy_hub",
+        "page_corporate_analysis",
         "page_position_trading",
         "page_etoro_trading",
         "page_paper_trading",
@@ -127,6 +128,7 @@ try:
     page_buy_hold_avoid = _nav["page_buy_hold_avoid"]
     page_extreme_oversold = _nav["page_extreme_oversold"]
     page_algo_strategy_hub = _nav["page_algo_strategy_hub"]
+    page_corporate_analysis = _nav["page_corporate_analysis"]
     page_position_trading = _nav["page_position_trading"]
     page_etoro_trading = _nav["page_etoro_trading"]
     page_paper_trading = _nav["page_paper_trading"]
@@ -291,6 +293,7 @@ NAV_PAGES = {
     ],
     "🤖 Algo Strategy": [
         st.Page(page_algo_strategy_hub, title="Algo Strategy Hub", icon="🤖"),
+        st.Page(page_corporate_analysis, title="AI Corporate Analysis (7-Step)", icon="🔬"),
         st.Page(page_position_trading, title="NDX Position Trading", icon="🧭"),
         st.Page(page_etoro_trading, title="eToro Trading", icon="🌍"),
         st.Page(page_central_brain, title="Central Brain (TV → AI → Exchange)", icon="🧠"),
